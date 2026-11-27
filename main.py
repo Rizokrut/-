@@ -1,22 +1,25 @@
 import asyncio
+import csv
 import html
+import io
 import logging
 import os
 import re
-import time
+import secrets
 import tempfile
-from datetime import datetime
+import time
+from datetime import datetime, timedelta
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (
+    BufferedInputFile,
     CallbackQuery,
     FSInputFile,
     InlineKeyboardButton,
@@ -27,9 +30,19 @@ from aiogram.types import (
 )
 
 import database as db
-from config import ADMIN_ID, BOT_TOKEN, CHANNEL_ID, CHANNEL_URL
+import journal
+import timeutil
+from config import (
+    ADMIN_ID,
+    BOT_TOKEN,
+    CHANNEL_ID,
+    CHANNEL_URL,
+    LOG_CHAT_ID,
+)
+from middlewares import ErrorLogMiddleware, RetryMiddleware
+from storage import SQLiteStorage
 
-TZ = ZoneInfo("Asia/Tashkent")
+TZ = timeutil.TZ
 NIGHT_START = 2   # 02:00
 NIGHT_END = 7     # 07:00
 NIGHT_COOLDOWN_SEC = 30 * 60  # 30 минут в ночном режиме
@@ -41,6 +54,34 @@ NICK_CHANGE_COOLDOWN_SEC = 24 * 3600  # ник раз в сутки
 COOLDOWN_OPTIONS = (1, 5, 10, 15, 20)
 # варианты ручного мута (минуты); 0 = навсегда (до снятия)
 MUTE_OPTIONS = (5, 15, 30, 60, 180, 0)
+
+MAX_TEXT_LEN = 3500
+MAX_CAPTION_LEN = 900
+MAX_FILE_MB = 50
+REPORT_WINDOW_SEC = 600
+REPORT_MAX_PER_WINDOW = 3
+REPORT_MAX_PER_DAY = 10
+REPORT_CLICK_WINDOW_SEC = 600
+REPORT_CLICK_MAX = 5
+REPORT_SESSION_TTL_SEC = 900
+REPORT_REASON_MAX = 300
+BLOCKED_EXTENSIONS = {
+    ".exe", ".msi", ".msix", ".appx", ".bat", ".cmd", ".com", ".pif",
+    ".scr", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".ps1",
+    ".psm1", ".jar", ".apk", ".dll", ".sys", ".drv", ".cpl", ".hta",
+    ".reg", ".lnk", ".iso", ".img", ".vhd", ".vhdx", ".deb", ".rpm",
+    ".dmg", ".pkg", ".torrent",
+}
+RESERVED_NICKS = {
+    "admin", "админ", "administrator", "moderator", "модератор",
+    "owner", "владелец", "support", "поддержка", "bot", "бот",
+    "spletni", "сплетни", "spletni_gubkinabot", "spltnigubkinabot",
+    "gubkin", "гбукин", "гubkin",
+}
+
+
+def is_owner(user_id: int) -> bool:
+    return int(user_id) == int(ADMIN_ID)
 
 
 def channel_chat_id():
@@ -60,6 +101,8 @@ router = Router()
 MENU = {"💬 Сплетни", "📜 Правила", "↩️ Ответить", "🎭 Ник", "👤 Админ"}
 ADMIN_MENU = {
     "📊 Статистика",
+    "🗂 Журнал",
+    "🔎 Поиск по логу",
     "⏱ Кулдаун",
     "🌙 Ночной режим",
     "🔇 Снять мут",
@@ -96,8 +139,7 @@ TG_POST_RE = re.compile(
 # только буквы и цифры (лат/кир), без пробелов, _ и -
 NICK_RE = re.compile(r"^[^\W_]{2,20}$", re.UNICODE)
 
-pending_media: dict[str, dict] = {}
-_counter = {"n": 0, "msg_id": None}
+_counter = {"n": 0}
 
 
 class Flow(StatesGroup):
@@ -109,7 +151,11 @@ class Flow(StatesGroup):
     admin_add = State()
     admin_remove = State()
     admin_import_db = State()
+    admin_import_confirm = State()
     admin_broadcast = State()
+    admin_log_search = State()
+    admin_log_date = State()
+    report_reason = State()
     set_nick = State()
 
 
@@ -129,7 +175,8 @@ def menu_kb() -> ReplyKeyboardMarkup:
 def admin_kb() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
-            [KeyboardButton(text="📊 Статистика"), KeyboardButton(text="⏱ Кулдаун")],
+            [KeyboardButton(text="📊 Статистика"), KeyboardButton(text="🗂 Журнал")],
+            [KeyboardButton(text="🔎 Поиск по логу"), KeyboardButton(text="⏱ Кулдаун")],
             [KeyboardButton(text="🌙 Ночной режим"), KeyboardButton(text="📢 Рассылка")],
             [KeyboardButton(text="🚫 Дать мут"), KeyboardButton(text="🔇 Снять мут")],
             [KeyboardButton(text="👥 Список админов")],
@@ -161,6 +208,8 @@ async def _dispatch_menu(message: Message, state: FSMContext) -> None:
         "🎭 Ник": nick_start,
         "👤 Админ": admin_link,
         "📊 Статистика": admin_stats,
+        "🗂 Журнал": admin_journal,
+        "🔎 Поиск по логу": admin_log_search_start,
         "⏱ Кулдаун": admin_cooldown,
         "🌙 Ночной режим": admin_night,
         "🔇 Снять мут": admin_unmute_start,
@@ -327,6 +376,8 @@ def validate_nick(raw: str) -> str | None:
         return None
     if has_forbidden_links(nick):
         return None
+    if nick.casefold() in RESERVED_NICKS:
+        return None
     return nick
 
 
@@ -373,36 +424,43 @@ def fmt_left(seconds: float) -> str:
 MARKER = re.compile(r"·n:(\d+)·")
 
 
-def _desc_with_n(desc: str | None, n: int) -> str:
-    base = MARKER.sub("", desc or "").strip()
-    tag = f"·n:{n}·"
-    if not base:
-        return tag
-    return f"{base}\n{tag}"
+async def _clean_old_counter_marker(bot: Bot) -> None:
+    if await db.get_setting("counter_marker_cleaned", "") == "1":
+        return
+    try:
+        chat = await bot.get_chat(channel_chat_id())
+        desc = getattr(chat, "description", None) or ""
+        if MARKER.search(desc):
+            cleaned = MARKER.sub("", desc).strip()
+            await bot.set_chat_description(channel_chat_id(), cleaned)
+        await db.set_setting("counter_marker_cleaned", "1")
+    except Exception:
+        logger.exception("remove old counter marker")
 
 
 async def load_counter(bot: Bot) -> None:
+    """Load the post number from SQLite; migrate it from the old channel marker once."""
+    saved = await db.get_setting("post_counter", "")
+    if saved != "":
+        _counter["n"] = int(saved)
+        await _clean_old_counter_marker(bot)
+        return
     try:
         chat = await bot.get_chat(channel_chat_id())
         desc = getattr(chat, "description", None) or ""
         match = MARKER.search(desc)
-        if match:
-            _counter["n"] = int(match.group(1))
-            return
+        number = int(match.group(1)) if match else 0
+        await db.set_post_counter(number)
+        _counter["n"] = number
+        await _clean_old_counter_marker(bot)
     except Exception:
         logger.exception("load_counter")
-    _counter["n"] = 0
+        _counter["n"] = 0
 
 
 async def next_number(bot: Bot) -> int:
-    _counter["n"] = int(_counter["n"] or 0) + 1
-    n = _counter["n"]
-    try:
-        chat = await bot.get_chat(channel_chat_id())
-        desc = getattr(chat, "description", None) or ""
-        await bot.set_chat_description(channel_chat_id(), _desc_with_n(desc, n))
-    except Exception:
-        logger.exception("save_counter")
+    n = await db.next_post_number()
+    _counter["n"] = n
     return n
 
 
@@ -411,12 +469,11 @@ async def next_number(bot: Bot) -> int:
 async def is_member(bot: Bot, user_id: int) -> bool:
     try:
         member = await bot.get_chat_member(channel_chat_id(), user_id)
-        return member.status in (
-            "member",
-            "administrator",
-            "creator",
-            "restricted",
-        )
+        if member.status in ("member", "administrator", "creator"):
+            return True
+        if member.status == "restricted":
+            return bool(getattr(member, "is_member", False))
+        return False
     except Exception:
         logger.exception("get_chat_member")
         return False
@@ -426,7 +483,12 @@ async def flood_ok(message: Message) -> bool:
     """Кулдаун + ночной режим + ручной мут. Админы без ограничений."""
     uid = message.from_user.id
     try:
-        await db.touch_user(uid)
+        await db.touch_user(
+            uid,
+            username=message.from_user.username,
+            first_name=message.from_user.first_name,
+            last_name=message.from_user.last_name,
+        )
     except Exception:
         logger.exception("touch_user")
     if await db.is_admin(uid):
@@ -477,7 +539,17 @@ async def flood_ok(message: Message) -> bool:
 async def gate(message: Message) -> bool:
     if await db.is_admin(message.from_user.id):
         return True
+    if await db.is_blocked(message.from_user.id):
+        await message.answer("🚫 Доступ к боту закрыт администратором.")
+        return False
     if not await is_member(message.bot, message.from_user.id):
+        await db.log_event(
+            "sub_blocked",
+            actor_id=message.from_user.id,
+            chat_id=message.chat.id,
+            message_id=message.message_id,
+            data={"text": (message.text or message.caption or "")[:300]},
+        )
         await message.answer(
             "📢 Сначала подпишись на канал со сплетнями.",
             reply_markup=sub_kb(),
@@ -510,7 +582,18 @@ def _forward_channel_id(message: Message) -> tuple[str | None, int | None]:
 async def start(message: Message, state: FSMContext) -> None:
     await state.clear()
     try:
-        await db.touch_user(message.from_user.id)
+        await db.touch_user(
+            message.from_user.id,
+            username=message.from_user.username,
+            first_name=message.from_user.first_name,
+            last_name=message.from_user.last_name,
+        )
+        await db.log_event(
+            "user_start",
+            actor_id=message.from_user.id,
+            chat_id=message.chat.id,
+            data={"username": message.from_user.username},
+        )
     except Exception:
         logger.exception("touch_user start")
     if not await gate(message):
@@ -595,10 +678,12 @@ async def admin_link(message: Message, state: FSMContext) -> None:
             "🛠 <b>Админ-меню</b>\n"
             f"• ⏱ Кулдаун: <b>{cd} мин</b>\n"
             f"• 🌙 Ночной режим: <b>{night_s}</b> (02:00–07:00 Ташкент, раз в 30 мин)\n"
+            "• 🗂 Журнал: посты, пользователи, жалобы, действия, ошибки\n"
+            "• 🔎 Поиск по логу: текст, @username или ID\n"
             "• 📢 Рассылка всем, кто писал в канал\n"
             "• 🚫 / 🔇 Дать / снять мут\n"
-            "• 👥 / ➕ / ➖ Админы\n"
-            "• 💾 / 📥 Экспорт и импорт базы\n"
+            "• 👥 / ➕ / ➖ Админы (добавляет/удаляет только владелец)\n"
+            "• 💾 / 📥 Экспорт и импорт базы (только владелец)\n"
             "• ↩️ Назад",
             reply_markup=admin_kb(),
         )
@@ -609,6 +694,16 @@ async def admin_link(message: Message, state: FSMContext) -> None:
         ]
     )
     await message.answer("Связь с админом:", reply_markup=kb)
+
+
+@router.message(F.text == "🗂 Журнал")
+async def admin_journal_button(message: Message, state: FSMContext) -> None:
+    await admin_journal(message, state)
+
+
+@router.message(F.text == "🔎 Поиск по логу")
+async def admin_log_search_button(message: Message, state: FSMContext) -> None:
+    await admin_log_search_start(message, state)
 
 
 # ─── ник ───────────────────────────────────────────────────────────────────────
@@ -641,6 +736,7 @@ async def nick_start(message: Message, state: FSMContext) -> None:
 @router.callback_query(F.data == "nick:del")
 async def nick_delete_cb(callback: CallbackQuery, state: FSMContext) -> None:
     await db.clear_nick(callback.from_user.id)
+    await db.log_event("nick_clear", actor_id=callback.from_user.id)
     await state.clear()
     try:
         await callback.message.edit_text(
@@ -690,6 +786,7 @@ async def nick_set(message: Message, state: FSMContext) -> None:
     # восстановление того же ника после удаления — без сдвига таймера
     if not current and last and nick == last:
         await db.set_nick(message.from_user.id, nick, bump_changed=False)
+        await db.log_event("nick_set", actor_id=message.from_user.id, data={"nick": nick})
         await state.clear()
         await message.answer(
             f"✅ Ник снова: <b>(c) {html.escape(nick)}</b>",
@@ -707,6 +804,7 @@ async def nick_set(message: Message, state: FSMContext) -> None:
         return
 
     await db.set_nick(message.from_user.id, nick, bump_changed=True)
+    await db.log_event("nick_set", actor_id=message.from_user.id, data={"nick": nick})
     await state.clear()
     await message.answer(
         f"✅ Ник установлен: <b>(c) {html.escape(nick)}</b>",
@@ -721,34 +819,33 @@ async def admin_stats(message: Message, state: FSMContext) -> None:
     if not await db.is_admin(message.from_user.id):
         return
     await state.clear()
-    now = time.time()
-    async with db.aiosqlite.connect(db.DB_PATH) as conn:
-        cur = await conn.execute("SELECT COUNT(*) FROM posts")
-        posts_count = (await cur.fetchone())[0]
-        cur = await conn.execute("SELECT COUNT(DISTINCT user_id) FROM posts")
-        authors_count = (await cur.fetchone())[0]
-        cur = await conn.execute(
-            "SELECT COUNT(*) FROM rate WHERE muted_until > ?", (now,)
-        )
-        muted_count = (await cur.fetchone())[0]
-        cur = await conn.execute(
-            "SELECT COUNT(*) FROM users WHERE nick IS NOT NULL AND nick != ''"
-        )
-        nick_count = (await cur.fetchone())[0]
+    start, end, _ = timeutil.day_bounds()
+    stats = await db.get_stats(start, end)
     cd = await db.get_cooldown_min()
     night = await db.get_night_mode()
     night_s = "вкл" if night else "выкл"
     night_now = "да 🌙" if (night and is_night_hours()) else "нет"
+    size_mb = stats["db_size"] / 1024 / 1024
+    report_kb_rows = [
+        [
+            InlineKeyboardButton(text="🗂 Открыть журнал", callback_data="j:menu"),
+            InlineKeyboardButton(text="📤 CSV за день", callback_data="j:csv:today"),
+        ],
+        [InlineKeyboardButton(text="💾 Бэкап БД", callback_data="j:bak")],
+    ]
     await message.answer(
         f"📊 <b>Статистика</b>\n"
-        f"Постов в базе: <b>{posts_count}</b>\n"
-        f"Уникальных авторов: <b>{authors_count}</b>\n"
-        f"С никами: <b>{nick_count}</b>\n"
-        f"Сейчас в муте: <b>{muted_count}</b>\n"
+        f"Постов всего: <b>{stats['posts_total']}</b> · сегодня: <b>{stats['posts_period']}</b>\n"
+        f"Удалено сегодня: <b>{stats['posts_deleted']}</b>\n"
+        f"Пользователей: <b>{stats['users_total']}</b> · новых: <b>{stats['users_new']}</b>\n"
+        f"Активных сегодня: <b>{stats['users_active']}</b>\n"
+        f"С никами: <b>{stats['nicks']}</b> · в муте: <b>{stats['muted']}</b>\n"
+        f"Жалоб открыто: <b>{stats['reports_open']}</b> · медиа на модерации: <b>{stats['media_pending']}</b>\n"
+        f"Ошибок сегодня: <b>{stats['errors']}</b> · база: <b>{size_mb:.2f} МБ</b>\n"
         f"Текущий номер: <b>№{_counter['n']}</b>\n"
         f"Кулдаун: <b>{cd} мин</b>\n"
         f"Ночной режим: <b>{night_s}</b> (сейчас: {night_now})",
-        reply_markup=admin_kb(),
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=report_kb_rows),
     )
 
 
@@ -781,6 +878,11 @@ async def admin_cooldown_set(callback: CallbackQuery) -> None:
         await callback.answer("Недоступно")
         return
     await db.set_cooldown_min(minutes)
+    await db.log_event(
+        "setting_cooldown",
+        actor_id=callback.from_user.id,
+        data={"minutes": minutes},
+    )
     await callback.message.edit_text(
         f"✅ Кулдаун установлен: <b>{minutes} мин</b>",
         reply_markup=cooldown_kb(minutes),
@@ -815,6 +917,11 @@ async def admin_night_toggle(callback: CallbackQuery) -> None:
     enabled = await db.get_night_mode()
     new = not enabled
     await db.set_night_mode(new)
+    await db.log_event(
+        "setting_night",
+        actor_id=callback.from_user.id,
+        data={"enabled": new},
+    )
     status = "включён ✅" if new else "выключен ❌"
     now_t = datetime.now(TZ).strftime("%H:%M")
     await callback.message.edit_text(
@@ -871,6 +978,11 @@ async def admin_broadcast_do(message: Message, state: FSMContext) -> None:
         return
 
     await state.clear()
+    await db.log_event(
+        "broadcast_start",
+        actor_id=message.from_user.id,
+        data={"total": len(recipients)},
+    )
     status_msg = await message.answer(
         f"⏳ Рассылка на {len(recipients)} чел.…"
     )
@@ -879,10 +991,12 @@ async def admin_broadcast_do(message: Message, state: FSMContext) -> None:
     fail = 0
     for i, uid in enumerate(recipients):
         try:
-            await message.bot.copy_message(
-                chat_id=uid,
-                from_chat_id=message.chat.id,
-                message_id=message.message_id,
+            await journal.safe_call(
+                lambda uid=uid: message.bot.copy_message(
+                    chat_id=uid,
+                    from_chat_id=message.chat.id,
+                    message_id=message.message_id,
+                )
             )
             ok += 1
         except Exception:
@@ -893,6 +1007,15 @@ async def admin_broadcast_do(message: Message, state: FSMContext) -> None:
         else:
             await asyncio.sleep(0.05)
 
+    await db.log_event(
+        "broadcast_done",
+        actor_id=message.from_user.id,
+        data={"ok": ok, "fail": fail, "total": len(recipients)},
+    )
+    await journal.mirror_admin(
+        message.bot,
+        f"📢 Рассылка: отправлено {ok}, ошибок {fail} из {len(recipients)}",
+    )
     try:
         await status_msg.edit_text(
             f"✅ Рассылка завершена\n"
@@ -945,7 +1068,14 @@ async def admin_unmute_do(message: Message, state: FSMContext) -> None:
         return
     rate = await db.get_rate(uid)
     await db.set_rate(uid, rate.get("last_sent_at") or 0, rate.get("streak") or 0, 0)
+    await db.log_event(
+        "unmute", actor_id=message.from_user.id, target_user_id=uid
+    )
     await state.clear()
+    await journal.mirror_admin(
+        message.bot,
+        f"🔊 Размут: {journal.user_link(uid)} (админ {message.from_user.id})",
+    )
     await message.answer(f"✅ Мут снят у <code>{uid}</code>", reply_markup=admin_kb())
 
 
@@ -1104,6 +1234,17 @@ async def admin_mute_do(callback: CallbackQuery, state: FSMContext) -> None:
         label = fmt_left(minutes * 60)
 
     await db.set_mute(uid, until)
+    await db.log_event(
+        "mute",
+        actor_id=callback.from_user.id,
+        target_user_id=uid,
+        data={"minutes": minutes, "until": until},
+    )
+    await journal.mirror_admin(
+        callback.bot,
+        f"🔇 Мут {label}: {journal.user_link(uid)} "
+        f"(админ {callback.from_user.id})",
+    )
     await state.clear()
     await callback.message.edit_text(
         f"✅ Мут выдан <code>{uid}</code> на {label}"
@@ -1129,7 +1270,8 @@ async def admin_list(message: Message, state: FSMContext) -> None:
 
 @router.message(F.text == "➕ Добавить админа")
 async def admin_add_start(message: Message, state: FSMContext) -> None:
-    if not await db.is_admin(message.from_user.id):
+    if not is_owner(message.from_user.id):
+        await message.answer("Добавлять админов может только владелец.")
         return
     await state.set_state(Flow.admin_add)
     await message.answer(
@@ -1140,7 +1282,7 @@ async def admin_add_start(message: Message, state: FSMContext) -> None:
 
 @router.message(Flow.admin_add, F.text)
 async def admin_add_do(message: Message, state: FSMContext) -> None:
-    if not await db.is_admin(message.from_user.id):
+    if not is_owner(message.from_user.id):
         await state.clear()
         return
     if message.text and message.text in ALL_BUTTONS:
@@ -1155,6 +1297,7 @@ async def admin_add_do(message: Message, state: FSMContext) -> None:
     added = await db.add_admin(uid)
     await state.clear()
     if added:
+        await db.log_event("admin_add", actor_id=message.from_user.id, target_user_id=uid)
         await message.answer(f"✅ Админ <code>{uid}</code> добавлен", reply_markup=admin_kb())
     else:
         await message.answer(f"ℹ️ <code>{uid}</code> уже админ", reply_markup=admin_kb())
@@ -1162,7 +1305,8 @@ async def admin_add_do(message: Message, state: FSMContext) -> None:
 
 @router.message(F.text == "➖ Удалить админа")
 async def admin_remove_start(message: Message, state: FSMContext) -> None:
-    if not await db.is_admin(message.from_user.id):
+    if not is_owner(message.from_user.id):
+        await message.answer("Удалять админов может только владелец.")
         return
     await state.set_state(Flow.admin_remove)
     await message.answer(
@@ -1174,7 +1318,7 @@ async def admin_remove_start(message: Message, state: FSMContext) -> None:
 
 @router.message(Flow.admin_remove, F.text)
 async def admin_remove_do(message: Message, state: FSMContext) -> None:
-    if not await db.is_admin(message.from_user.id):
+    if not is_owner(message.from_user.id):
         await state.clear()
         return
     if message.text and message.text in ALL_BUTTONS:
@@ -1189,6 +1333,9 @@ async def admin_remove_do(message: Message, state: FSMContext) -> None:
     result = await db.remove_admin(uid, protect_id=ADMIN_ID)
     await state.clear()
     if result == "ok":
+        await db.log_event(
+            "admin_remove", actor_id=message.from_user.id, target_user_id=uid
+        )
         await message.answer(f"✅ Админ <code>{uid}</code> удалён", reply_markup=admin_kb())
     elif result == "protected":
         await message.answer("🚫 Главного админа удалить нельзя", reply_markup=admin_kb())
@@ -1202,7 +1349,8 @@ async def admin_remove_do(message: Message, state: FSMContext) -> None:
 @router.message(F.text == "💾 Экспорт БД")
 @router.message(Command("export_db"))
 async def export_db(message: Message, state: FSMContext) -> None:
-    if not await db.is_admin(message.from_user.id):
+    if not is_owner(message.from_user.id):
+        await message.answer("Экспорт базы доступен только владельцу.")
         return
     await state.clear()
 
@@ -1221,27 +1369,35 @@ async def export_db(message: Message, state: FSMContext) -> None:
                 "После деплоя отправь его боту через кнопку «📥 Импорт БД»"
             ),
         )
+        await db.log_event("export_db", actor_id=message.from_user.id)
     except Exception:
         logger.exception("export_db")
         await message.answer("Не удалось отправить файл")
+    finally:
+        if db_path != db.DB_FILE:
+            try:
+                db_path.unlink(missing_ok=True)
+            except OSError:
+                logger.exception("export_db cleanup")
 
 
 @router.message(F.text == "📥 Импорт БД")
 @router.message(Command("import_db"))
 async def import_db_start(message: Message, state: FSMContext) -> None:
-    if not await db.is_admin(message.from_user.id):
+    if not is_owner(message.from_user.id):
+        await message.answer("Импорт базы доступен только владельцу.")
         return
     await state.set_state(Flow.admin_import_db)
     await message.answer(
         "📥 Пришли файл <code>gossip.db</code> как документ.\n"
-        "Текущая база будет полностью заменена.",
+        "Перед заменой бот сделает резервную копию текущей базы.",
         reply_markup=admin_kb(),
     )
 
 
 @router.message(Flow.admin_import_db, F.document)
 async def import_db_do(message: Message, state: FSMContext) -> None:
-    if not await db.is_admin(message.from_user.id):
+    if not is_owner(message.from_user.id):
         await state.clear()
         return
 
@@ -1250,20 +1406,103 @@ async def import_db_do(message: Message, state: FSMContext) -> None:
         await message.answer("Нужен файл с расширением .db")
         return
 
+    tmp_path = ""
     try:
         with tempfile.NamedTemporaryFile(delete=False, suffix=".db") as tmp:
-            await message.bot.download(doc, destination=tmp.name)
             tmp_path = tmp.name
-
-        await db.import_db_from_file(tmp_path)
-        os.unlink(tmp_path)
-
-        await state.clear()
-        await message.answer("✅ База успешно импортирована!", reply_markup=admin_kb())
+        await message.bot.download(doc, destination=tmp_path)
+        ok, reason = await asyncio.to_thread(db.validate_db_file, tmp_path)
+        if not ok:
+            await message.answer(f"❌ Файл не подходит: {reason}")
+            await state.clear()
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            return
+        backup = await db.backup_db_file("pre-import")
+        await state.update_data(
+            import_tmp=tmp_path,
+            import_backup=str(backup),
+        )
+        await state.set_state(Flow.admin_import_confirm)
+        await message.answer(
+            "⚠️ <b>Заменить текущую базу?</b>\n"
+            f"Резервная копия: <code>{html.escape(backup.name)}</code>\n"
+            "После импорта бот перечитает счётчик постов.",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(
+                            text="✅ Да, заменить", callback_data="import:yes"
+                        ),
+                        InlineKeyboardButton(
+                            text="❌ Отмена", callback_data="import:no"
+                        ),
+                    ]
+                ]
+            ),
+        )
     except Exception:
         logger.exception("import_db")
-        await message.answer("❌ Ошибка при импорте базы")
+        await message.answer("❌ Ошибка при проверке базы")
         await state.clear()
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+@router.callback_query(F.data.in_({"import:yes", "import:no"}))
+async def import_db_confirm(callback: CallbackQuery, state: FSMContext) -> None:
+    if not is_owner(callback.from_user.id):
+        await callback.answer()
+        return
+    data = await state.get_data()
+    tmp_path = data.get("import_tmp")
+    backup = data.get("import_backup")
+    await state.clear()
+    if callback.data == "import:no":
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        try:
+            await callback.message.edit_text("Импорт отменён.")
+        except Exception:
+            pass
+        await callback.answer("Отменено")
+        return
+    if not tmp_path or not os.path.exists(tmp_path):
+        await callback.answer("Файл уже удалён", show_alert=True)
+        return
+    try:
+        await db.import_db_from_file(tmp_path)
+        await db.ensure_main_admin(ADMIN_ID)
+        await load_counter(callback.bot)
+        await db.log_event(
+            "import_db",
+            actor_id=callback.from_user.id,
+            data={"backup": backup},
+        )
+        try:
+            await callback.message.edit_text(
+                "✅ База импортирована.\n"
+                f"Резервная копия: <code>{html.escape(backup or '')}</code>"
+            )
+        except Exception:
+            pass
+        await callback.answer("Готово")
+    except Exception:
+        logger.exception("import_db apply")
+        await callback.answer("Ошибка импорта", show_alert=True)
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
 
 
 @router.message(F.text == "↩️ Назад")
@@ -1289,10 +1528,140 @@ async def no_stickers(message: Message) -> None:
 
 # ─── публикация ───────────────────────────────────────────────────────────────
 
+def make_report_token() -> str:
+    return secrets.token_hex(4)
+
+
+REPORT_REASONS = {
+    "spam": "Спам / флуд",
+    "abuse": "Оскорбление / травля",
+    "ads": "Реклама / ссылки",
+    "scam": "Мошенничество",
+    "other": "Другая причина",
+}
+
+
+def report_reason_kb(token: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="Спам / флуд", callback_data=f"rep:{token}:spam"
+                ),
+                InlineKeyboardButton(
+                    text="Оскорбление", callback_data=f"rep:{token}:abuse"
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="Реклама / ссылки", callback_data=f"rep:{token}:ads"
+                ),
+                InlineKeyboardButton(
+                    text="Мошенничество", callback_data=f"rep:{token}:scam"
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="✍️ Другая причина", callback_data=f"rep:{token}:other"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="Отмена", callback_data=f"rep:{token}:cancel"
+                )
+            ],
+        ]
+    )
+
+
+def media_kind(message: Message) -> str:
+    if message.photo:
+        return "photo"
+    if message.video:
+        return "video"
+    if message.animation:
+        return "animation"
+    if message.document:
+        return "document"
+    if message.voice:
+        return "voice"
+    if message.video_note:
+        return "video_note"
+    return "media"
+
+
+def media_file_id(message: Message) -> str | None:
+    if message.photo:
+        return message.photo[-1].file_id
+    for attr in ("video", "animation", "document", "voice", "video_note", "audio"):
+        obj = getattr(message, attr, None)
+        if obj is not None:
+            return getattr(obj, "file_id", None)
+    return None
+
+
+def media_file_name(message: Message) -> str | None:
+    doc = message.document
+    return doc.file_name if doc else None
+
+
+def media_file_size(message: Message) -> int | None:
+    if message.document and message.document.file_size:
+        return message.document.file_size
+    for attr in ("video", "animation", "voice", "video_note", "audio"):
+        obj = getattr(message, attr, None)
+        size = getattr(obj, "file_size", None) if obj is not None else None
+        if size:
+            return int(size)
+    return None
+
+
+def media_limit_reason(message: Message) -> str | None:
+    if message.caption and len(message.caption) > MAX_CAPTION_LEN:
+        return f"Подпись длиннее {MAX_CAPTION_LEN} символов."
+    name = media_file_name(message) or ""
+    ext = Path(name).suffix.lower()
+    if ext in BLOCKED_EXTENSIONS:
+        return f"Файлы {ext} запрещены."
+    size = media_file_size(message)
+    if size and size > MAX_FILE_MB * 1024 * 1024:
+        return f"Файл больше {MAX_FILE_MB} МБ."
+    return None
+
+
+def incoming_payload(message: Message, kind: str) -> dict:
+    return {
+        "user_id": message.from_user.id,
+        "chat_id": message.chat.id,
+        "message_id": message.message_id,
+        "kind": kind,
+        "text": message.text,
+        "caption": message.caption,
+        "file_id": media_file_id(message),
+        "file_name": media_file_name(message),
+        "file_size": media_file_size(message),
+    }
+
+
 async def publish_text(message: Message, reply_to: int | None = None) -> None:
+    await db.log_incoming(**incoming_payload(message, "text"))
     if not await gate(message):
+        await db.update_incoming_status(
+            message.from_user.id,
+            message.chat.id,
+            message.message_id,
+            status="blocked",
+            reason="no_subscription",
+        )
         return
     if not await flood_ok(message):
+        await db.update_incoming_status(
+            message.from_user.id,
+            message.chat.id,
+            message.message_id,
+            status="blocked",
+            reason="rate_limit",
+        )
         return
     raw = message.text or message.caption or ""
     link_mid, body = split_post_link(raw)
@@ -1306,12 +1675,43 @@ async def publish_text(message: Message, reply_to: int | None = None) -> None:
         or (has_forbidden_links(raw, allow_post_link=True) and not link_mid)
         or message_has_forbidden_entities(message, allow_post_link=allow)
     ):
+        await db.update_incoming_status(
+            message.from_user.id,
+            message.chat.id,
+            message.message_id,
+            status="rejected",
+            reason="links",
+        )
+        await db.log_event(
+            "post_rejected",
+            actor_id=message.from_user.id,
+            data={"reason": "links", "text": body[:500]},
+        )
         await message.answer("Эй ковбой, полегче — ссылки и упоминания запрещены.")
         return
 
     if not body.strip():
+        await db.update_incoming_status(
+            message.from_user.id,
+            message.chat.id,
+            message.message_id,
+            status="rejected",
+            reason="empty",
+        )
         if link_mid:
             await message.answer("Напиши текст ответа вместе со ссылкой.")
+        return
+    if len(body.strip()) > MAX_TEXT_LEN:
+        await db.update_incoming_status(
+            message.from_user.id,
+            message.chat.id,
+            message.message_id,
+            status="rejected",
+            reason="too_long",
+        )
+        await message.answer(
+            f"Слишком длинно: максимум {MAX_TEXT_LEN} символов."
+        )
         return
     try:
         n = await next_number(message.bot)
@@ -1322,9 +1722,40 @@ async def publish_text(message: Message, reply_to: int | None = None) -> None:
             reply_to_message_id=reply_to,
             disable_web_page_preview=True,
         )
-        await db.save_post(sent.message_id, message.from_user.id)
+        await db.save_post(
+            sent.message_id,
+            message.from_user.id,
+            post_no=n,
+            kind="text",
+            text=body.strip(),
+            nick=nick,
+            reply_to=reply_to,
+        )
+        await db.update_incoming_status(
+            message.from_user.id,
+            message.chat.id,
+            message.message_id,
+            status="published",
+            post_id=sent.message_id,
+        )
+        post = await db.get_post(sent.message_id)
+        await db.log_event(
+            "post_published",
+            actor_id=message.from_user.id,
+            post_id=sent.message_id,
+            data={"post_no": n, "kind": "text"},
+        )
+        if post:
+            await journal.mirror_post(message.bot, post)
     except Exception:
         logger.exception("send channel")
+        await db.update_incoming_status(
+            message.from_user.id,
+            message.chat.id,
+            message.message_id,
+            status="rejected",
+            reason="send_failed",
+        )
         await message.answer("⚠️ Не отправилось. Проверь, что бот админ канала.")
 
 
@@ -1351,15 +1782,20 @@ async def channel_forward_to_reply(message: Message, state: FSMContext) -> None:
     if await db.is_admin(message.from_user.id) and mid:
         uid = await db.get_post_author(mid)
         if uid:
-            try:
-                chat = await message.bot.get_chat(uid)
-                name = html.escape(chat.full_name or chat.first_name or "—")
-                uname = f" @{chat.username}" if chat.username else ""
-                who = f"{name}{uname}\n<code>{uid}</code>"
-            except Exception:
-                who = f"<code>{uid}</code>"
+            user = await db.get_user(uid)
+            who = journal.user_link(
+                uid,
+                journal.user_name(user),
+                (user or {}).get("username"),
+            )
+            await db.log_event(
+                "author_lookup",
+                actor_id=message.from_user.id,
+                target_user_id=uid,
+                post_id=mid,
+            )
             await message.answer(
-                f"🤫 Автор:\n{who}",
+                f"🤫 Автор {journal.post_link(mid, 'поста')}:\n{who}",
                 reply_markup=mute_offer_kb(uid),
             )
         else:
@@ -1372,9 +1808,25 @@ async def channel_forward_to_reply(message: Message, state: FSMContext) -> None:
 
 @router.message(F.photo | F.video | F.animation | F.document | F.voice | F.video_note)
 async def media_msg(message: Message, state: FSMContext) -> None:
+    kind = media_kind(message)
+    await db.log_incoming(**incoming_payload(message, kind))
     if not await gate(message):
+        await db.update_incoming_status(
+            message.from_user.id,
+            message.chat.id,
+            message.message_id,
+            status="blocked",
+            reason="no_subscription",
+        )
         return
     if not await flood_ok(message):
+        await db.update_incoming_status(
+            message.from_user.id,
+            message.chat.id,
+            message.message_id,
+            status="blocked",
+            reason="rate_limit",
+        )
         return
     caption = message.caption or ""
     link_mid, body = split_post_link(caption)
@@ -1383,34 +1835,89 @@ async def media_msg(message: Message, state: FSMContext) -> None:
         or has_forbidden_links(caption, allow_post_link=True)
         or message_has_forbidden_entities(message, allow_post_link=bool(link_mid))
     ):
+        await db.update_incoming_status(
+            message.from_user.id,
+            message.chat.id,
+            message.message_id,
+            status="rejected",
+            reason="links",
+        )
+        await db.log_event(
+            "post_rejected",
+            actor_id=message.from_user.id,
+            data={"reason": "links", "kind": kind},
+        )
         await message.answer("Эй ковбой, полегче — ссылки и упоминания запрещены.")
+        return
+    reason = media_limit_reason(message)
+    if reason:
+        await db.update_incoming_status(
+            message.from_user.id,
+            message.chat.id,
+            message.message_id,
+            status="rejected",
+            reason=reason,
+        )
+        await db.log_event(
+            "post_rejected",
+            actor_id=message.from_user.id,
+            data={"reason": reason, "kind": kind},
+        )
+        await message.answer(f"🚫 {reason}")
         return
     data = await state.get_data()
     reply_to = data.get("reply_to") or link_mid
     await state.clear()
     key = f"{message.from_user.id}:{message.message_id}"
-    pending_media[key] = {
-        "user_id": message.from_user.id,
-        "chat_id": message.chat.id,
-        "message_id": message.message_id,
-        "caption": body,
-        "reply_to": reply_to,
-    }
+    await db.save_pending_media(
+        key,
+        user_id=message.from_user.id,
+        chat_id=message.chat.id,
+        message_id=message.message_id,
+        kind=kind,
+        caption=body,
+        reply_to=reply_to,
+        file_id=media_file_id(message),
+    )
+    await db.update_incoming_status(
+        message.from_user.id,
+        message.chat.id,
+        message.message_id,
+        status="pending",
+    )
+    await db.log_event(
+        "media_pending",
+        actor_id=message.from_user.id,
+        data={"kind": kind, "key": key},
+    )
+    user = await db.get_user(message.from_user.id)
+    author = journal.user_link(
+        message.from_user.id,
+        journal.user_name(user),
+        (user or {}).get("username"),
+    )
+    preview = html.escape((body or "").strip()[:600])
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="Ок", callback_data=f"m:ok:{key}"),
-                InlineKeyboardButton(text="Нет", callback_data=f"m:no:{key}"),
+                InlineKeyboardButton(text="✅ Опубликовать", callback_data=f"m:ok:{key}"),
+                InlineKeyboardButton(text="❌ Отклонить", callback_data=f"m:no:{key}"),
             ]
         ]
     )
     for admin_id in await db.list_admins():
         try:
-            await message.bot.copy_message(admin_id, message.chat.id, message.message_id)
+            await message.bot.copy_message(
+                admin_id, message.chat.id, message.message_id
+            )
             await message.bot.send_message(
                 admin_id,
-                f"Медиа на проверку\nid {message.from_user.id}",
+                f"🛡 <b>Медиа на проверку</b>\n"
+                f"Автор: {author}\n"
+                f"Тип: <b>{kind}</b>"
+                + (f"\n\n{preview}" if preview else ""),
                 reply_markup=kb,
+                disable_web_page_preview=True,
             )
         except Exception:
             logger.exception("send media to admin %s", admin_id)
@@ -1423,12 +1930,30 @@ async def media_mod(callback: CallbackQuery) -> None:
         await callback.answer()
         return
     _, decision, key = callback.data.split(":", 2)
-    item = pending_media.pop(key, None)
+    item = await db.get_pending_media(key)
     if not item:
         await callback.answer("Уже разобрано")
         return
+    await db.delete_pending_media(key)
     if decision == "no":
-        await callback.answer("Нет")
+        await db.update_incoming_status(
+            item["user_id"],
+            item["chat_id"],
+            item["message_id"],
+            status="rejected",
+            reason="media_moderation",
+        )
+        await db.log_event(
+            "media_rejected",
+            actor_id=callback.from_user.id,
+            target_user_id=item["user_id"],
+            data={"key": key, "kind": item.get("kind")},
+        )
+        try:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        await callback.answer("Отклонено")
         return
     try:
         n = await next_number(callback.bot)
@@ -1440,11 +1965,1361 @@ async def media_mod(callback: CallbackQuery) -> None:
             caption=format_post(item.get("caption") or "", n, nick=nick),
             reply_to_message_id=item.get("reply_to"),
         )
-        await db.save_post(sent.message_id, item["user_id"])
+        await db.save_post(
+            sent.message_id,
+            item["user_id"],
+            post_no=n,
+            kind=item.get("kind") or "media",
+            caption=item.get("caption") or "",
+            file_id=item.get("file_id"),
+            nick=nick,
+            reply_to=item.get("reply_to"),
+        )
+        await db.update_incoming_status(
+            item["user_id"],
+            item["chat_id"],
+            item["message_id"],
+            status="published",
+            post_id=sent.message_id,
+        )
+        post = await db.get_post(sent.message_id)
+        await db.log_event(
+            "media_approved",
+            actor_id=callback.from_user.id,
+            target_user_id=item["user_id"],
+            post_id=sent.message_id,
+            data={"kind": item.get("kind"), "post_no": n},
+        )
+        if post:
+            await journal.mirror_post(callback.bot, post)
+        try:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
     except Exception:
         logger.exception("publish media")
+        await db.update_incoming_status(
+            item["user_id"],
+            item["chat_id"],
+            item["message_id"],
+            status="rejected",
+            reason="media_publish_failed",
+        )
         await callback.message.answer("Не смог запостить в канал")
     await callback.answer()
+
+
+# ─── журнал: интерактивные кнопки ─────────────────────────────────────────────
+
+KIND_LABELS = {
+    "text": "текст",
+    "photo": "фото",
+    "video": "видео",
+    "animation": "гиф",
+    "document": "файл",
+    "voice": "голос",
+    "video_note": "видеосообщение",
+    "media": "медиа",
+}
+STATUS_LABELS = {
+    "published": "опубликован",
+    "deleted": "удалён",
+    "pending": "на модерации",
+    "rejected": "отклонён",
+    "blocked": "заблокирован",
+}
+
+
+def _btn(text: str, data: str) -> InlineKeyboardButton:
+    return InlineKeyboardButton(text=text, callback_data=data)
+
+
+def _period_row(prefix: str, period: str) -> list[InlineKeyboardButton]:
+    return [
+        _btn("Сегодня" + (" ✅" if period == "today" else ""), f"j:{prefix}:today:0"),
+        _btn("Вчера" + (" ✅" if period == "yesterday" else ""), f"j:{prefix}:yesterday:0"),
+        _btn("7 дней" + (" ✅" if period == "7d" else ""), f"j:{prefix}:7d:0"),
+        _btn("30 дней" + (" ✅" if period == "30d" else ""), f"j:{prefix}:30d:0"),
+    ]
+
+
+def journal_menu_kb(period: str = "today") -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                _btn("📝 Посты", f"j:p:{period}:0"),
+                _btn("👤 Пользователи", f"j:u:{period}:0"),
+            ],
+            [
+                _btn("🚩 Жалобы", "j:r:open:0"),
+                _btn("🛠 Действия", f"j:e:{period}:0"),
+            ],
+            [
+                _btn("⚠️ Ошибки", f"j:x:{period}:0"),
+                _btn("🔎 Поиск", "j:s"),
+            ],
+            [
+                _btn("📅 Выбрать дату", "j:date"),
+                _btn("📤 CSV за период", f"j:csv:{period}"),
+            ],
+            [_btn("💾 Бэкап БД", "j:bak")],
+            [_btn("⬅️ Назад", "j:back")],
+        ]
+    )
+
+
+async def _journal_edit(
+    callback: CallbackQuery, text: str, kb: InlineKeyboardMarkup | None = None
+) -> None:
+    try:
+        await callback.message.edit_text(
+            text,
+            reply_markup=kb,
+            disable_web_page_preview=True,
+        )
+    except TelegramBadRequest as exc:
+        if "message is not modified" not in str(exc):
+            try:
+                await callback.message.answer(
+                    text, reply_markup=kb, disable_web_page_preview=True
+                )
+            except Exception:
+                logger.exception("journal answer")
+    except Exception:
+        logger.exception("journal edit")
+
+
+async def admin_journal(message: Message, state: FSMContext) -> None:
+    if not await db.is_admin(message.from_user.id):
+        return
+    await state.clear()
+    await message.answer(
+        "🗂 <b>Журнал</b>\n"
+        "Посты, пользователи, жалобы, действия админов и ошибки.\n"
+        "Период по умолчанию — сегодня.",
+        reply_markup=journal_menu_kb("today"),
+    )
+
+
+async def admin_log_search_start(message: Message, state: FSMContext) -> None:
+    if not await db.is_admin(message.from_user.id):
+        return
+    await state.set_state(Flow.admin_log_search)
+    await message.answer(
+        "🔎 Пришли текст, <code>@username</code> или <code>telegram_id</code>.\n"
+        "Поищу по постам, никам и пользователям."
+    )
+
+
+def _post_card_text(post: dict) -> str:
+    no = post.get("post_no") or post.get("channel_msg_id")
+    kind = KIND_LABELS.get(str(post.get("kind")), str(post.get("kind") or "текст"))
+    status = STATUS_LABELS.get(str(post.get("status")), str(post.get("status") or "—"))
+    author = journal.user_link(
+        post.get("user_id"),
+        post.get("first_name") or post.get("username") or str(post.get("user_id")),
+        post.get("username"),
+    )
+    nick = f"\nНик: <b>{html.escape(post.get('nick'))}</b>" if post.get("nick") else ""
+    body = (post.get("text") or post.get("caption") or "").strip()
+    if len(body) > 3000:
+        body = body[:3000] + "…"
+    deleted = (
+        f"\nУдалён: <b>{html.escape(str(post.get('deleted_at')))}</b>"
+        if post.get("deleted_at")
+        else ""
+    )
+    return (
+        f"📝 <b>Пост #{no}</b> · {html.escape(str(post.get('created_at') or ''))} · {kind}\n"
+        f"Автор: {author}{nick}\n"
+        f"Статус: <b>{status}</b>{deleted}\n"
+        f"Жалоб: <b>{post.get('report_count') or 0}</b>\n\n"
+        f"{html.escape(body) if body else '—'}"
+    )
+
+
+def _post_card_kb(post: dict) -> InlineKeyboardMarkup:
+    pid = int(post["channel_msg_id"])
+    uid = int(post["user_id"])
+    rows = []
+    if post.get("status") != "deleted":
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="🔗 Открыть в канале", url=journal.post_url(pid)
+                )
+            ]
+        )
+    rows.append(
+        [
+            _btn("👤 Автор", f"j:user:{uid}"),
+            _btn("🕓 История", f"j:uh:{uid}:0"),
+            _btn("🔇 Мут 1 ч", f"ra:mute:{uid}:{pid}:0"),
+        ]
+    )
+    if post.get("report_count"):
+        rows.append(
+            [
+                _btn(
+                    f"🚩 Жалобы ({post.get('report_count')})",
+                    f"j:rp:{pid}:0",
+                )
+            ]
+        )
+    rows.append(
+        [
+            _btn("🗑 Удалить пост", f"ra:del:{pid}:0"),
+            _btn("⬅️ Назад", "j:m"),
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _user_card_text(user: dict | None, uid: int, stats: dict) -> str:
+    if user:
+        name = journal.user_name(user)
+        username = f"@{html.escape(user['username'])}" if user.get("username") else "—"
+        nick = html.escape(user.get("nick") or "—")
+        first = html.escape(str(user.get("created_at") or "—"))
+        last = html.escape(str(user.get("last_seen_at") or "—"))
+        blocked = "да 🚫" if user.get("is_blocked") else "нет"
+    else:
+        name, username, nick, first, last = str(uid), "—", "—", "—", "—"
+        blocked = "нет"
+    return (
+        f"👤 <b>{html.escape(name)}</b>\n"
+        f"ID: <a href=\"tg://user?id={uid}\">{uid}</a>\n"
+        f"Username: {username}\n"
+        f"Ник: <b>{nick}</b>\n"
+        f"Первый визит: {first}\n"
+        f"Последний визит: {last}\n"
+        f"Постов: <b>{stats.get('posts', 0)}</b> · удалено: <b>{stats.get('deleted', 0)}</b>\n"
+        f"Отклонено: <b>{stats.get('rejected', 0)}</b> · жалоб на посты: <b>{stats.get('reports', 0)}</b>\n"
+        f"Жалоб сделал: <b>{stats.get('reports_made', 0)}</b>\n"
+        f"Заблокирован: <b>{blocked}</b>"
+    )
+
+
+def _user_card_kb(user: dict | None, uid: int) -> InlineKeyboardMarkup:
+    rows = [
+        [
+            _btn("🕓 История", f"j:uh:{uid}:0"),
+            _btn("📥 Входящие", f"j:ui:{uid}:0"),
+            _btn("🔇 Мут 1 ч", f"ra:mute:{uid}:0:0"),
+        ],
+        [
+            _btn("🔇 Мут 24 ч", f"ra:mute24:{uid}:0:0"),
+            _btn(
+                "🚫 Разблокировать" if (user or {}).get("is_blocked") else "🚫 Бан",
+                f"ra:unban:{uid}" if (user or {}).get("is_blocked") else f"ra:ban:{uid}",
+            ),
+        ],
+        [
+            _btn("📋 Скопировать ID", f"j:copy:{uid}"),
+            _btn("⬅️ В меню", "j:m"),
+        ],
+    ]
+    if user and user.get("username"):
+        rows.insert(
+            0,
+            [
+                InlineKeyboardButton(
+                    text="✉️ Написать",
+                    url=f"https://t.me/{user['username']}",
+                )
+            ],
+        )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def _show_posts_list(callback: CallbackQuery, period: str, page: int) -> None:
+    start, end, label = timeutil.period_bounds(period)
+    total = await db.count_posts(start, end)
+    posts = await db.list_posts(start, end, limit=6, offset=page * 6)
+    lines = [f"📝 <b>Посты</b> · {html.escape(label)} · всего {total}"]
+    rows = []
+    for post in posts:
+        no = post.get("post_no") or post.get("channel_msg_id")
+        author = journal.user_name(post) or str(post.get("user_id"))
+        rows.append(
+            [
+                _btn(
+                    f"#{no} · {post.get('kind') or 'текст'} · {author[:24]}",
+                    f"j:post:{post['channel_msg_id']}",
+                )
+            ]
+        )
+    if not posts:
+        lines.append("\nЗа этот период постов нет.")
+    rows.append(_period_row("p", period))
+    nav = []
+    if page > 0:
+        nav.append(_btn("⬅️", f"j:p:{period}:{page - 1}"))
+    if (page + 1) * 6 < total:
+        nav.append(_btn("➡️", f"j:p:{period}:{page + 1}"))
+    if nav:
+        rows.append(nav)
+    rows.append([_btn("🗂 В меню", "j:m")])
+    await _journal_edit(callback, "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+async def _show_users_list(callback: CallbackQuery, period: str, page: int) -> None:
+    start, end, label = timeutil.period_bounds(period)
+    total = await db.count_users(start, end)
+    users = await db.list_users(start, end, limit=6, offset=page * 6)
+    lines = [f"👤 <b>Пользователи</b> · {html.escape(label)} · всего {total}"]
+    rows = []
+    for user in users:
+        name = journal.user_name(user)
+        nick = f" · (c) {user['nick']}" if user.get("nick") else ""
+        rows.append(
+            [
+                _btn(
+                    f"{name[:26]}{nick}",
+                    f"j:user:{user['telegram_id']}",
+                )
+            ]
+        )
+    if not users:
+        lines.append("\nЗа этот период активности нет.")
+    rows.append(_period_row("u", period))
+    nav = []
+    if page > 0:
+        nav.append(_btn("⬅️", f"j:u:{period}:{page - 1}"))
+    if (page + 1) * 6 < total:
+        nav.append(_btn("➡️", f"j:u:{period}:{page + 1}"))
+    if nav:
+        rows.append(nav)
+    rows.append([_btn("🗂 В меню", "j:m")])
+    await _journal_edit(callback, "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+async def _show_reports(callback: CallbackQuery, page: int) -> None:
+    total = await db.count_reports("open")
+    reports = await db.list_reports("open", limit=6, offset=page * 6)
+    lines = [f"🚩 <b>Открытые жалобы</b> · всего {total}"]
+    rows = []
+    for report in reports:
+        post_id = report.get("post_id")
+        no = report.get("post_no") or post_id
+        reporter_name = " ".join(
+            part
+            for part in (
+                report.get("reporter_first_name"),
+                report.get("reporter_last_name"),
+            )
+            if part
+        ).strip() or report.get("reporter_username") or str(
+            report.get("reporter_id")
+        )
+        reporter = journal.user_link(
+            report.get("reporter_id"),
+            reporter_name,
+            report.get("reporter_username"),
+        )
+        reason = (report.get("reason") or "—").strip()
+        lines.append(
+            f"\n#{report['id']} · пост #{no}\n"
+            f"Пожаловался: {reporter}\n"
+            f"Причина: <b>{html.escape(reason[:300])}</b>"
+        )
+        rows.append(
+            [
+                _btn(f"Открыть пост #{no}", f"j:post:{post_id}"),
+                _btn("👤 Кто пожаловался", f"j:user:{report['reporter_id']}"),
+            ]
+        )
+        rows.append([_btn("✅ Закрыть жалобу", f"ra:ign:{report['id']}")])
+    if not reports:
+        lines.append("\nОткрытых жалоб нет.")
+    nav = []
+    if page > 0:
+        nav.append(_btn("⬅️", f"j:r:open:{page - 1}"))
+    if (page + 1) * 6 < total:
+        nav.append(_btn("➡️", f"j:r:open:{page + 1}"))
+    if nav:
+        rows.append(nav)
+    rows.append([_btn("🗂 В меню", "j:m")])
+    await _journal_edit(callback, "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+async def _show_post_reports(
+    callback: CallbackQuery, post_id: int, page: int
+) -> None:
+    post = await db.get_post(post_id)
+    total = await db.count_reports_for_post(post_id)
+    reports = await db.list_reports_for_post(post_id, limit=6, offset=page * 6)
+    no = (post or {}).get("post_no") or post_id
+    lines = [f"🚩 <b>Жалобы на пост #{no}</b> · всего {total}"]
+    rows = []
+    for report in reports:
+        reporter_name = " ".join(
+            part
+            for part in (
+                report.get("reporter_first_name"),
+                report.get("reporter_last_name"),
+            )
+            if part
+        ).strip() or report.get("reporter_username") or str(
+            report.get("reporter_id")
+        )
+        reporter = journal.user_link(
+            report.get("reporter_id"),
+            reporter_name,
+            report.get("reporter_username"),
+        )
+        status = "🟢 открыта" if report.get("status") == "open" else "⚪ закрыта"
+        lines.append(
+            f"\n#{report['id']} · {status} · {html.escape(str(report.get('created_at') or ''))}\n"
+            f"Пожаловался: {reporter}\n"
+            f"Причина: <b>{html.escape((report.get('reason') or '—')[:300])}</b>"
+        )
+        row = [
+            _btn(
+                f"👤 {reporter_name[:20]}",
+                f"j:user:{report['reporter_id']}",
+            )
+        ]
+        if report.get("status") == "open":
+            row.append(_btn("✅ Закрыть", f"ra:ign:{report['id']}"))
+        rows.append(row)
+    if not reports:
+        lines.append("\nЖалоб нет.")
+    nav = []
+    if page > 0:
+        nav.append(_btn("⬅️", f"j:rp:{post_id}:{page - 1}"))
+    if (page + 1) * 6 < total:
+        nav.append(_btn("➡️", f"j:rp:{post_id}:{page + 1}"))
+    if nav:
+        rows.append(nav)
+    rows.append(
+        [
+            _btn("📝 К посту", f"j:post:{post_id}"),
+            _btn("🗂 В меню", "j:m"),
+        ]
+    )
+    await _journal_edit(
+        callback, "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+    )
+
+
+async def _show_events(
+    callback: CallbackQuery, period: str, page: int, errors_only: bool = False
+) -> None:
+    start, end, label = timeutil.period_bounds(period)
+    severity = "error" if errors_only else None
+    total = await db.count_events(start, end, severity=severity)
+    events = await db.list_events(
+        start, end, severity=severity, limit=6, offset=page * 6
+    )
+    title = "⚠️ Ошибки" if errors_only else "🛠 Действия"
+    lines = [f"{title} · {html.escape(label)} · всего {total}"]
+    rows = []
+    for event in events:
+        label_ev = journal.EVENT_LABELS.get(event.get("type"), event.get("type"))
+        actor = journal.user_link(event.get("actor_id")) if event.get("actor_id") else "—"
+        target = (
+            journal.user_link(event.get("target_user_id"))
+            if event.get("target_user_id")
+            else ""
+        )
+        post = (
+            journal.post_link(event.get("post_id"), f"#{event['post_id']}")
+            if event.get("post_id")
+            else ""
+        )
+        lines.append(
+            f"\n{html.escape(str(event.get('ts') or ''))} · {label_ev}"
+            + (f" · {actor}" if event.get("actor_id") else "")
+            + (f" → {target}" if target else "")
+            + (f" · {post}" if post else "")
+        )
+        if event.get("post_id"):
+            rows.append([_btn(f"Открыть #{event['post_id']}", f"j:post:{event['post_id']}")])
+        elif event.get("target_user_id"):
+            rows.append(
+                [_btn(f"Пользователь {event['target_user_id']}", f"j:user:{event['target_user_id']}")]
+            )
+    if not events:
+        lines.append("\nЗаписей нет.")
+    prefix = "x" if errors_only else "e"
+    rows.append(_period_row(prefix, period))
+    nav = []
+    if page > 0:
+        nav.append(_btn("⬅️", f"j:{prefix}:{period}:{page - 1}"))
+    if (page + 1) * 6 < total:
+        nav.append(_btn("➡️", f"j:{prefix}:{period}:{page + 1}"))
+    if nav:
+        rows.append(nav)
+    rows.append([_btn("🗂 В меню", "j:m")])
+    await _journal_edit(callback, "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+async def _show_post(callback: CallbackQuery, post_id: int) -> None:
+    post = await db.get_post(post_id)
+    if not post:
+        await callback.answer("Пост не найден", show_alert=True)
+        return
+    await _journal_edit(callback, _post_card_text(post), _post_card_kb(post))
+
+
+async def _show_user(callback: CallbackQuery, uid: int) -> None:
+    user = await db.get_user(uid)
+    stats = await db.get_user_stats(uid)
+    await _journal_edit(
+        callback, _user_card_text(user, uid, stats), _user_card_kb(user, uid)
+    )
+
+
+async def _show_user_posts(callback: CallbackQuery, uid: int, page: int) -> None:
+    total = await db.count_user_posts(uid)
+    posts = await db.list_user_posts(uid, limit=6, offset=page * 6)
+    lines = [f"🕓 <b>История</b> · ID <code>{uid}</code> · постов {total}"]
+    rows = []
+    for post in posts:
+        no = post.get("post_no") or post.get("channel_msg_id")
+        lines.append(
+            f"\n#{no} · {html.escape(str(post.get('created_at') or ''))} · "
+            f"{STATUS_LABELS.get(post.get('status'), post.get('status'))}"
+        )
+        rows.append([_btn(f"Открыть #{no}", f"j:post:{post['channel_msg_id']}")])
+    if not posts:
+        lines.append("\nПостов нет.")
+    nav = []
+    if page > 0:
+        nav.append(_btn("⬅️", f"j:uh:{uid}:{page - 1}"))
+    if (page + 1) * 6 < total:
+        nav.append(_btn("➡️", f"j:uh:{uid}:{page + 1}"))
+    if nav:
+        rows.append(nav)
+    rows.append([_btn("👤 Карточка", f"j:user:{uid}"), _btn("🗂 В меню", "j:m")])
+    await _journal_edit(callback, "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+async def _show_incoming(callback: CallbackQuery, uid: int) -> None:
+    rows_data = await db.list_incoming(uid, limit=10)
+    lines = [f"📥 <b>Входящие</b> · ID <code>{uid}</code>"]
+    for item in rows_data:
+        body = (item.get("text") or item.get("caption") or "").strip()
+        if len(body) > 160:
+            body = body[:160] + "…"
+        lines.append(
+            f"\n{html.escape(str(item.get('created_at') or ''))} · "
+            f"{STATUS_LABELS.get(item.get('status'), item.get('status'))}"
+            + (f" ({html.escape(item.get('reason'))})" if item.get("reason") else "")
+            + (f"\n{html.escape(body)}" if body else "")
+        )
+    rows = [
+        [_btn("👤 Карточка", f"j:user:{uid}"), _btn("🗂 В меню", "j:m")]
+    ]
+    await _journal_edit(callback, "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+async def _build_csv(period: str) -> tuple[BufferedInputFile, BufferedInputFile | None, str]:
+    start, end, label = timeutil.period_bounds(period)
+    posts = await db.list_posts(start, end, limit=20000)
+    out = io.StringIO()
+    writer = csv.writer(out, delimiter=";")
+    writer.writerow(
+        [
+            "post_no",
+            "channel_msg_id",
+            "created_at",
+            "user_id",
+            "username",
+            "nick",
+            "kind",
+            "status",
+            "deleted_at",
+            "report_count",
+            "text",
+        ]
+    )
+    for post in posts:
+        writer.writerow(
+            [
+                post.get("post_no"),
+                post.get("channel_msg_id"),
+                post.get("created_at"),
+                post.get("user_id"),
+                post.get("username"),
+                post.get("nick"),
+                post.get("kind"),
+                post.get("status"),
+                post.get("deleted_at"),
+                post.get("report_count"),
+                (post.get("text") or post.get("caption") or "").replace("\n", " "),
+            ]
+        )
+    posts_file = BufferedInputFile(
+        out.getvalue().encode("utf-8-sig"),
+        filename=f"posts-{label.replace('..', '_')}.csv",
+    )
+    events = await db.list_events(start, end, limit=20000)
+    events_file = None
+    if events:
+        eout = io.StringIO()
+        ewriter = csv.writer(eout, delimiter=";")
+        ewriter.writerow(
+            ["ts", "type", "severity", "actor_id", "target_user_id", "post_id", "data"]
+        )
+        for event in events:
+            ewriter.writerow(
+                [
+                    event.get("ts"),
+                    event.get("type"),
+                    event.get("severity"),
+                    event.get("actor_id"),
+                    event.get("target_user_id"),
+                    event.get("post_id"),
+                    event.get("data"),
+                ]
+            )
+        events_file = BufferedInputFile(
+            eout.getvalue().encode("utf-8-sig"),
+            filename=f"events-{label.replace('..', '_')}.csv",
+        )
+    return posts_file, events_file, label
+
+
+async def _send_csv(callback: CallbackQuery, period: str) -> None:
+    posts_file, events_file, label = await _build_csv(period)
+    await callback.message.answer_document(
+        posts_file, caption=f"📤 CSV по постам · {label}"
+    )
+    if events_file:
+        await callback.message.answer_document(
+            events_file, caption=f"📤 CSV по событиям · {label}"
+        )
+
+
+@router.callback_query(F.data == "j:m")
+async def journal_menu_cb(callback: CallbackQuery) -> None:
+    if not await db.is_admin(callback.from_user.id):
+        await callback.answer()
+        return
+    await _journal_edit(
+        callback,
+        "🗂 <b>Журнал</b>\n"
+        "Посты, пользователи, жалобы, действия админов и ошибки.\n"
+        "Период по умолчанию — сегодня.",
+        journal_menu_kb("today"),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "j:back")
+async def journal_back_cb(callback: CallbackQuery) -> None:
+    if not await db.is_admin(callback.from_user.id):
+        await callback.answer()
+        return
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await callback.message.answer("🛠 Админ-меню", reply_markup=admin_kb())
+    await callback.answer()
+
+
+@router.callback_query(F.data == "j:s")
+async def journal_search_cb(callback: CallbackQuery, state: FSMContext) -> None:
+    if not await db.is_admin(callback.from_user.id):
+        await callback.answer()
+        return
+    await state.set_state(Flow.admin_log_search)
+    await callback.message.answer(
+        "🔎 Пришли текст, <code>@username</code> или <code>telegram_id</code>."
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "j:date")
+async def journal_date_cb(callback: CallbackQuery, state: FSMContext) -> None:
+    if not await db.is_admin(callback.from_user.id):
+        await callback.answer()
+        return
+    await state.set_state(Flow.admin_log_date)
+    await callback.message.answer(
+        "📅 Пришли дату в формате <code>ДД.ММ.ГГГГ</code> или <code>ГГГГ-ММ-ДД</code>."
+    )
+    await callback.answer()
+
+
+@router.message(Flow.admin_log_date, F.text)
+async def journal_date_do(message: Message, state: FSMContext) -> None:
+    if not await db.is_admin(message.from_user.id):
+        await state.clear()
+        return
+    if message.text and message.text in ALL_BUTTONS:
+        await state.clear()
+        await _dispatch_menu(message, state)
+        return
+    parsed = timeutil.parse_date(message.text or "")
+    if not parsed:
+        await message.answer("Не понял дату. Пример: 24.11.2026")
+        return
+    await state.clear()
+    label = parsed.strftime("%Y-%m-%d")
+    await message.answer(
+        f"🗂 Журнал за <b>{label}</b>",
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    _btn("📝 Посты", f"j:p:date:{label}:0"),
+                    _btn("👤 Пользователи", f"j:u:date:{label}:0"),
+                ],
+                [
+                    _btn("🛠 Действия", f"j:e:date:{label}:0"),
+                    _btn("⚠️ Ошибки", f"j:x:date:{label}:0"),
+                ],
+                [
+                    _btn("📤 CSV", f"j:csv:date:{label}"),
+                    _btn("🗂 В меню", "j:m"),
+                ],
+            ]
+        ),
+    )
+
+
+@router.callback_query(F.data == "j:bak")
+async def journal_backup_cb(callback: CallbackQuery) -> None:
+    if not is_owner(callback.from_user.id):
+        await callback.answer("Только владелец", show_alert=True)
+        return
+    try:
+        path = await db.backup_db_file("manual")
+        await callback.message.answer_document(
+            FSInputFile(path, filename=path.name),
+            caption="💾 Резервная копия базы",
+        )
+        await db.log_event("export_db", actor_id=callback.from_user.id)
+        await callback.answer("Бэкап отправлен")
+    except Exception:
+        logger.exception("journal backup")
+        await callback.answer("Ошибка бэкапа", show_alert=True)
+
+
+@router.callback_query(F.data.startswith("j:csv:"))
+async def journal_csv_cb(callback: CallbackQuery) -> None:
+    if not await db.is_admin(callback.from_user.id):
+        await callback.answer()
+        return
+    period = callback.data.split(":", 2)[2]
+    try:
+        await _send_csv(callback, period)
+        await callback.answer("CSV отправлен")
+    except Exception:
+        logger.exception("journal csv")
+        await callback.answer("Ошибка CSV", show_alert=True)
+
+
+@router.callback_query(F.data.startswith("j:copy:"))
+async def journal_copy_cb(callback: CallbackQuery) -> None:
+    uid = callback.data.split(":", 2)[2]
+    await callback.answer(f"ID: {uid}", show_alert=True)
+
+
+@router.callback_query(F.data.startswith("j:p:"))
+async def journal_posts_cb(callback: CallbackQuery) -> None:
+    if not await db.is_admin(callback.from_user.id):
+        await callback.answer()
+        return
+    rest = callback.data.split(":", 2)[2]
+    period, page_s = rest.rsplit(":", 1)
+    await _show_posts_list(callback, period, int(page_s))
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("j:u:"))
+async def journal_users_cb(callback: CallbackQuery) -> None:
+    if not await db.is_admin(callback.from_user.id):
+        await callback.answer()
+        return
+    rest = callback.data.split(":", 2)[2]
+    period, page_s = rest.rsplit(":", 1)
+    await _show_users_list(callback, period, int(page_s))
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("j:r:"))
+async def journal_reports_cb(callback: CallbackQuery) -> None:
+    if not await db.is_admin(callback.from_user.id):
+        await callback.answer()
+        return
+    _, _, _status, page_s = callback.data.split(":")
+    await _show_reports(callback, int(page_s))
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("j:rp:"))
+async def journal_post_reports_cb(callback: CallbackQuery) -> None:
+    if not await db.is_admin(callback.from_user.id):
+        await callback.answer()
+        return
+    _, _, post_id, page_s = callback.data.split(":")
+    await _show_post_reports(callback, int(post_id), int(page_s))
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("j:e:") | F.data.startswith("j:x:"))
+async def journal_events_cb(callback: CallbackQuery) -> None:
+    if not await db.is_admin(callback.from_user.id):
+        await callback.answer()
+        return
+    prefix, rest = callback.data.split(":", 2)[1:]
+    period, page_s = rest.rsplit(":", 1)
+    await _show_events(callback, period, int(page_s), errors_only=(prefix == "x"))
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("j:post:"))
+async def journal_post_cb(callback: CallbackQuery) -> None:
+    if not await db.is_admin(callback.from_user.id):
+        await callback.answer()
+        return
+    _, _, post_id = callback.data.split(":")
+    await _show_post(callback, int(post_id))
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("j:user:"))
+async def journal_user_cb(callback: CallbackQuery) -> None:
+    if not await db.is_admin(callback.from_user.id):
+        await callback.answer()
+        return
+    _, _, uid = callback.data.split(":")
+    await _show_user(callback, int(uid))
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("j:uh:"))
+async def journal_user_history_cb(callback: CallbackQuery) -> None:
+    if not await db.is_admin(callback.from_user.id):
+        await callback.answer()
+        return
+    _, _, uid, page_s = callback.data.split(":")
+    await _show_user_posts(callback, int(uid), int(page_s))
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("j:ui:"))
+async def journal_user_incoming_cb(callback: CallbackQuery) -> None:
+    if not await db.is_admin(callback.from_user.id):
+        await callback.answer()
+        return
+    _, _, uid = callback.data.split(":")
+    await _show_incoming(callback, int(uid))
+    await callback.answer()
+
+
+@router.message(Flow.admin_log_search, F.text)
+async def journal_search_do(message: Message, state: FSMContext) -> None:
+    if not await db.is_admin(message.from_user.id):
+        await state.clear()
+        return
+    if message.text and message.text in ALL_BUTTONS:
+        await state.clear()
+        await _dispatch_menu(message, state)
+        return
+    query = (message.text or "").strip().lstrip("@")
+    await state.clear()
+    if not query:
+        await message.answer("Пустой запрос.")
+        return
+    rows = []
+    if query.isdigit():
+        uid = int(query)
+        user = await db.get_user(uid)
+        if user:
+            rows.append([_btn(f"👤 {journal.user_name(user)}", f"j:user:{uid}")])
+        post = await db.get_post(uid)
+        if post:
+            rows.append(
+                [
+                    _btn(
+                        f"📝 Пост #{post.get('post_no') or uid}",
+                        f"j:post:{uid}",
+                    )
+                ]
+            )
+    users = await db.search_users(query, limit=6)
+    posts = await db.search_posts(query, limit=6)
+    for user in users:
+        rows.append(
+            [
+                _btn(
+                    f"👤 {journal.user_name(user)} · {user['telegram_id']}",
+                    f"j:user:{user['telegram_id']}",
+                )
+            ]
+        )
+    for post in posts:
+        no = post.get("post_no") or post.get("channel_msg_id")
+        rows.append(
+            [
+                _btn(
+                    f"📝 #{no} · {journal.user_name(post) or post.get('user_id')}",
+                    f"j:post:{post['channel_msg_id']}",
+                )
+            ]
+        )
+    if not rows:
+        await message.answer("🔎 Ничего не найдено.")
+        return
+    rows.append([_btn("🗂 В меню", "j:m")])
+    await message.answer(
+        f"🔎 Результаты по запросу <code>{html.escape(query)}</code>:",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows[:12]),
+    )
+
+
+async def send_daily_digest(bot: Bot, day: str | None = None) -> None:
+    if day is None:
+        day = (timeutil.now_local() - timedelta(days=1)).strftime("%Y-%m-%d")
+    start, end, label = timeutil.day_bounds(day)
+    stats = await db.get_stats(start, end)
+    posts = await db.list_posts(start, end, limit=3)
+    lines = [
+        f"📊 <b>Итоги за {label}</b>",
+        f"Постов: <b>{stats['posts_period']}</b> · удалено: <b>{stats['posts_deleted']}</b>",
+        f"Новых пользователей: <b>{stats['users_new']}</b> · активных: <b>{stats['users_active']}</b>",
+        f"Жалоб открыто: <b>{stats['reports_open']}</b> · медиа на модерации: <b>{stats['media_pending']}</b>",
+        f"Ошибок: <b>{stats['errors']}</b> · в муте: <b>{stats['muted']}</b>",
+    ]
+    if posts:
+        lines.append("\n<b>Последние посты:</b>")
+        for post in posts:
+            no = post.get("post_no") or post.get("channel_msg_id")
+            lines.append(
+                f"• {journal.post_link(post['channel_msg_id'], f'#{no}')} · "
+                f"{journal.user_name(post) or post.get('user_id')}"
+            )
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                _btn("📝 Посты за день", f"j:p:date:{label}:0"),
+                _btn("📤 CSV", f"j:csv:date:{label}"),
+            ],
+            [_btn("🗂 Журнал", "j:m")],
+        ]
+    )
+    try:
+        await journal.safe_call(
+            lambda: bot.send_message(
+                ADMIN_ID,
+                "\n".join(lines),
+                reply_markup=kb,
+                disable_web_page_preview=True,
+            )
+        )
+        posts_file, events_file, _ = await _build_csv(f"date:{label}")
+        await bot.send_document(ADMIN_ID, posts_file, caption=f"📤 Посты за {label}")
+        if events_file:
+            await bot.send_document(
+                ADMIN_ID, events_file, caption=f"📤 События за {label}"
+            )
+    except Exception:
+        logger.exception("daily digest")
+    await journal.send_log(
+        bot,
+        "\n".join(lines[:5]) + "\n\n🗂 Журнал доступен в админ-меню.",
+    )
+    await db.log_event("daily_digest", data=stats)
+
+
+async def daily_digest_loop(bot: Bot) -> None:
+    while True:
+        try:
+            now = timeutil.now_local()
+            target = now.replace(hour=9, minute=0, second=0, microsecond=0)
+            if target <= now:
+                target += timedelta(days=1)
+            await asyncio.sleep((target - now).total_seconds())
+            await send_daily_digest(bot)
+            await db.cleanup_old_data()
+            await db.cleanup_pending_media()
+            await db.cleanup_backups(30)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("daily digest loop")
+            await asyncio.sleep(3600)
+
+
+def _since(seconds: int) -> str:
+    return (timeutil.now_local() - timedelta(seconds=seconds)).strftime(
+        "%Y-%m-%d %H:%M:%S"
+    )
+
+
+async def _notify_report_admins(
+    bot: Bot,
+    post: dict,
+    reporter,
+    report_id: int,
+    reason: str,
+    count: int,
+) -> None:
+    author = journal.user_link(
+        post.get("user_id"),
+        post.get("first_name") or post.get("username") or str(post.get("user_id")),
+        post.get("username"),
+    )
+    reporter_link = journal.user_link(
+        reporter.id,
+        reporter.full_name or reporter.first_name or str(reporter.id),
+        reporter.username,
+    )
+    text = (
+        f"🚩 <b>Жалоба #{report_id}</b> на "
+        f"{journal.post_link(post.get('channel_msg_id'), 'пост')}\n"
+        f"Автор поста: {author}\n"
+        f"Пожаловался: {reporter_link}\n"
+        f"Причина: <b>{html.escape(reason or '—')}</b>\n"
+        f"Жалоб на пост: <b>{count}</b>\n\n"
+        f"{journal.post_preview(post)}"
+    )
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🗑 Удалить пост",
+                    callback_data=f"ra:del:{post['channel_msg_id']}:{report_id}",
+                ),
+                InlineKeyboardButton(
+                    text="🔇 Мут 1 ч",
+                    callback_data=f"ra:mute:{post['user_id']}:{post['channel_msg_id']}:{report_id}",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="✅ Игнорировать",
+                    callback_data=f"ra:ign:{report_id}",
+                )
+            ],
+        ]
+    )
+    await journal.notify_admins(bot, text, reply_markup=kb)
+    await journal.mirror_report(
+        bot, post, reporter.id, report_id, reason, count
+    )
+
+
+async def _file_report(
+    bot: Bot, token: str, reporter, reason: str
+) -> tuple[bool, str]:
+    session = await db.get_report_session(token)
+    if not session:
+        return False, "Жалоба устарела. Нажми кнопку под постом заново."
+    if int(session["reporter_id"]) != int(reporter.id):
+        return False, "Эта жалоба создана другим пользователем."
+    post = await db.get_post(int(session["post_id"]))
+    if not post or post.get("status") == "deleted":
+        await db.delete_report_session(token)
+        return False, "Пост уже удалён или не найден."
+    await db.touch_user(
+        reporter.id,
+        username=reporter.username,
+        first_name=reporter.first_name,
+        last_name=reporter.last_name,
+    )
+    report_id = await db.add_report(
+        int(session["post_id"]), reporter.id, reason[:REPORT_REASON_MAX]
+    )
+    await db.delete_report_session(token)
+    if not report_id:
+        return False, "Ты уже жаловался на этот пост."
+    post = await db.get_post(int(session["post_id"])) or post
+    count = int(post.get("report_count") or 1)
+    await db.log_event(
+        "report",
+        actor_id=reporter.id,
+        target_user_id=post.get("user_id"),
+        post_id=post["channel_msg_id"],
+        data={
+            "report_id": report_id,
+            "reason": reason[:REPORT_REASON_MAX],
+            "report_count": count,
+        },
+    )
+    # One notification per post, then only every fifth report. The journal
+    # still keeps every report with its reporter and reason.
+    if count == 1 or count % 5 == 0:
+        await _notify_report_admins(bot, post, reporter, report_id, reason, count)
+    return True, str(report_id)
+
+
+@router.callback_query(F.data.startswith("report:"))
+async def report_post(callback: CallbackQuery) -> None:
+    token = callback.data.split(":", 1)[1]
+    post = await db.get_post_by_token(token)
+    if not post:
+        await callback.answer("Пост не найден", show_alert=True)
+        return
+    if post.get("user_id") == callback.from_user.id:
+        await callback.answer("Это твой пост", show_alert=True)
+        return
+    post_id = int(post["channel_msg_id"])
+    if await db.has_report(post_id, callback.from_user.id):
+        await callback.answer("Ты уже жаловался на этот пост", show_alert=True)
+        return
+    since_window = _since(REPORT_CLICK_WINDOW_SEC)
+    clicks = await db.count_events_since(
+        callback.from_user.id, "report_click", since_window
+    )
+    if clicks >= REPORT_CLICK_MAX:
+        await db.log_event(
+            "report_rate_limited",
+            actor_id=callback.from_user.id,
+            post_id=post_id,
+            data={"clicks": clicks},
+        )
+        await callback.answer(
+            "Слишком много жалоб за короткое время. Попробуй позже.",
+            show_alert=True,
+        )
+        return
+    since_day = _since(86400)
+    reports_day = await db.count_reports_since(callback.from_user.id, since_day)
+    if reports_day >= REPORT_MAX_PER_DAY:
+        await callback.answer(
+            "На сегодня лимит жалоб исчерпан.", show_alert=True
+        )
+        return
+    reports_window = await db.count_reports_since(
+        callback.from_user.id, since_window
+    )
+    if reports_window >= REPORT_MAX_PER_WINDOW:
+        await db.log_event(
+            "report_rate_limited",
+            actor_id=callback.from_user.id,
+            post_id=post_id,
+            data={"window_reports": reports_window},
+        )
+        await callback.answer(
+            "Слишком много жалоб за короткое время. Попробуй позже.",
+            show_alert=True,
+        )
+        return
+    session = await db.get_report_session_for(
+        post_id, callback.from_user.id, _since(REPORT_SESSION_TTL_SEC)
+    )
+    if session:
+        session_token = session["token"]
+    else:
+        # Remove a stale session (token expired or the user abandoned it).
+        await db.delete_report_session_for(post_id, callback.from_user.id)
+        session_token = make_report_token()
+        created = await db.create_report_session(
+            session_token, post_id, callback.from_user.id
+        )
+        if not created:
+            session = await db.get_report_session_for(
+                post_id, callback.from_user.id, _since(REPORT_SESSION_TTL_SEC)
+            )
+            if not session:
+                await callback.answer("Не удалось создать жалобу", show_alert=True)
+                return
+            session_token = session["token"]
+    await db.log_event(
+        "report_click",
+        actor_id=callback.from_user.id,
+        post_id=post_id,
+        data={"token": session_token},
+    )
+    text = (
+        f"🚩 <b>Жалоба на пост "
+        f"{journal.post_link(post_id, '#' + str(post.get('post_no') or post_id))}</b>\n\n"
+        "Выбери причину жалобы. Админы увидят, кто пожаловался."
+    )
+    try:
+        await callback.bot.send_message(
+            callback.from_user.id,
+            text,
+            reply_markup=report_reason_kb(session_token),
+            disable_web_page_preview=True,
+        )
+        await callback.answer("Выбери причину в личке с ботом")
+    except Exception:
+        logger.exception("report reason message")
+        await callback.answer(
+            "Сначала открой @SpletniGubkinabot и нажми /start, "
+            "потом повтори жалобу.",
+            show_alert=True,
+        )
+
+
+@router.callback_query(F.data.startswith("rep:"))
+async def report_reason_cb(callback: CallbackQuery, state: FSMContext) -> None:
+    try:
+        _, token, reason = callback.data.split(":", 2)
+    except ValueError:
+        await callback.answer("Ошибка")
+        return
+    session = await db.get_report_session(token)
+    if not session or int(session["reporter_id"]) != int(callback.from_user.id):
+        await callback.answer("Жалоба устарела", show_alert=True)
+        return
+    if reason == "cancel":
+        await db.delete_report_session(token)
+        try:
+            await callback.message.edit_text("Жалоба отменена.")
+        except Exception:
+            pass
+        await callback.answer("Отменено")
+        return
+    if reason == "other":
+        await state.set_state(Flow.report_reason)
+        await state.update_data(report_token=token)
+        try:
+            await callback.message.edit_text(
+                "✍️ Напиши причину жалобы одним сообщением "
+                f"(до {REPORT_REASON_MAX} символов)."
+            )
+        except Exception:
+            pass
+        await callback.answer()
+        return
+    label = REPORT_REASONS.get(reason, reason)
+    ok, result = await _file_report(
+        callback.bot, token, callback.from_user, label
+    )
+    if ok:
+        try:
+            await callback.message.edit_text(
+                f"✅ Жалоба отправлена.\nПричина: <b>{html.escape(label)}</b>"
+            )
+        except Exception:
+            pass
+        await callback.answer("Жалоба отправлена")
+    else:
+        try:
+            await callback.message.edit_text(f"❌ {html.escape(result)}")
+        except Exception:
+            pass
+        await callback.answer(result, show_alert=True)
+
+
+@router.message(Flow.report_reason, F.text)
+async def report_reason_text(message: Message, state: FSMContext) -> None:
+    if message.chat.type != "private":
+        await state.clear()
+        return
+    data = await state.get_data()
+    token = data.get("report_token")
+    if not token:
+        await state.clear()
+        await message.answer("Жалоба устарела. Нажми кнопку под постом заново.")
+        return
+    reason = (message.text or "").strip()
+    if len(reason) < 3:
+        await message.answer("Опиши причину подробнее (минимум 3 символа).")
+        return
+    await state.clear()
+    ok, result = await _file_report(
+        message.bot, token, message.from_user, reason[:REPORT_REASON_MAX]
+    )
+    if ok:
+        await message.answer(
+            "✅ Жалоба отправлена. Админы увидят причину и автора жалобы."
+        )
+    else:
+        await message.answer(f"❌ {result}")
+
+
+@router.callback_query(F.data.startswith("ra:"))
+async def report_action(callback: CallbackQuery) -> None:
+    if not await db.is_admin(callback.from_user.id):
+        await callback.answer()
+        return
+    parts = callback.data.split(":")
+    action = parts[1] if len(parts) > 1 else ""
+    if action == "ign" and len(parts) >= 3:
+        report_id = int(parts[2])
+        await db.resolve_report(report_id, callback.from_user.id, "ignored")
+        await db.log_event(
+            "report_resolved",
+            actor_id=callback.from_user.id,
+            data={"report_id": report_id, "action": "ignored"},
+        )
+        try:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        await callback.answer("Игнорировано")
+        return
+    if action == "del" and len(parts) >= 4:
+        post_id, report_id = int(parts[2]), int(parts[3])
+        try:
+            await callback.bot.delete_message(channel_chat_id(), post_id)
+        except Exception:
+            logger.exception("delete reported post")
+        await db.mark_post_deleted(post_id, callback.from_user.id)
+        await db.resolve_report(report_id, callback.from_user.id, "resolved")
+        await db.log_event(
+            "post_deleted",
+            actor_id=callback.from_user.id,
+            post_id=post_id,
+            data={"report_id": report_id},
+        )
+        await journal.mirror_admin(
+            callback.bot,
+            f"🗑 Пост {journal.post_link(post_id)} удалён по жалобе "
+            f"{callback.from_user.id}",
+        )
+        try:
+            await callback.message.edit_text(
+                (callback.message.html_text or "") + "\n\n🗑 <b>Удалён</b>"
+            )
+        except Exception:
+            pass
+        await callback.answer("Пост удалён")
+        return
+    if action in ("mute", "mute24") and len(parts) >= 5:
+        uid, post_id, report_id = int(parts[2]), int(parts[3]), int(parts[4])
+        minutes = 1440 if action == "mute24" else 60
+        await db.set_mute(uid, time.time() + minutes * 60)
+        if report_id:
+            await db.resolve_report(report_id, callback.from_user.id, "resolved")
+        await db.log_event(
+            "mute",
+            actor_id=callback.from_user.id,
+            target_user_id=uid,
+            post_id=post_id or None,
+            data={"minutes": minutes, "reason": "report"},
+        )
+        await journal.mirror_admin(
+            callback.bot,
+            f"🔇 Мут {minutes // 60} ч: {journal.user_link(uid)}"
+            + (f" по жалобе на {journal.post_link(post_id)}" if post_id else ""),
+        )
+        try:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        await callback.answer("Мут выдан")
+        return
+    if action in ("ban", "unban") and len(parts) >= 3:
+        uid = int(parts[2])
+        blocked = action == "ban"
+        await db.set_blocked(uid, blocked)
+        await db.log_event(
+            "admin_ban" if blocked else "admin_unban",
+            actor_id=callback.from_user.id,
+            target_user_id=uid,
+        )
+        await journal.mirror_admin(
+            callback.bot,
+            ("🚫 Заблокирован " if blocked else "✅ Разблокирован ")
+            + journal.user_link(uid),
+        )
+        try:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        await callback.answer("Готово")
+        return
+    await callback.answer("Не понял действие")
 
 
 @router.message(F.text)
@@ -1460,28 +3335,97 @@ async def handle_health(request):
 
 
 async def run_health_server() -> None:
+    port_raw = os.getenv("PORT", "").strip()
+    if not port_raw:
+        logger.info("PORT is not set; health server disabled (polling-only bot)")
+        return
     app = web.Application()
     app.router.add_get("/", handle_health)
     runner = web.AppRunner(app)
     await runner.setup()
-    port = int(os.getenv("PORT", "10000"))
-    site = web.TCPSite(runner, "0.0.0.0", port)
+    site = web.TCPSite(runner, "0.0.0.0", int(port_raw))
     await site.start()
+    logger.info("Health server listening on 0.0.0.0:%s", port_raw)
+
+
+async def check_permissions(bot: Bot) -> None:
+    try:
+        me = await bot.get_me()
+        member = await bot.get_chat_member(channel_chat_id(), me.id)
+        missing: list[str] = []
+        if member.status not in ("administrator", "creator"):
+            missing.append("бот не админ канала")
+        else:
+            for attr, label in (
+                ("can_post_messages", "публикация сообщений"),
+                ("can_delete_messages", "удаление сообщений"),
+                ("can_restrict_members", "ограничение участников"),
+            ):
+                if not getattr(member, attr, False):
+                    missing.append(label)
+        if missing:
+            text = (
+                "🔑 <b>Не хватает прав в канале</b>\n"
+                + "\n".join(f"• {item}" for item in missing)
+                + "\n\nВыдай боту права администратора канала."
+            )
+            await journal.notify_admins(bot, text)
+            await journal.mirror_error(bot, "Не хватает прав: " + ", ".join(missing))
+            await db.log_event(
+                "permissions_missing",
+                severity="error",
+                data={"missing": missing},
+            )
+        if LOG_CHAT_ID:
+            try:
+                log_member = await bot.get_chat_member(LOG_CHAT_ID, me.id)
+                if log_member.status not in (
+                    "member",
+                    "administrator",
+                    "creator",
+                ):
+                    await journal.notify_admins(
+                        bot,
+                        "⚠️ Бот не состоит в лог-группе. Добавь его в лог-группу.",
+                    )
+            except Exception:
+                logger.exception("log chat membership check")
+    except Exception:
+        logger.exception("check_permissions")
 
 
 async def main() -> None:
+    logger.info("Using database: %s", db.DB_PATH)
     await db.init_db()
     await db.ensure_main_admin(ADMIN_ID)
+    await db.cleanup_pending_media()
     await run_health_server()
     bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
+    me = await bot.get_me()
     await load_counter(bot)
-    dp = Dispatcher(storage=MemoryStorage())
+    await check_permissions(bot)
+    dp = Dispatcher(storage=SQLiteStorage())
+    dp.message.middleware(RetryMiddleware())
+    dp.callback_query.middleware(RetryMiddleware())
+    dp.message.middleware(ErrorLogMiddleware())
+    dp.callback_query.middleware(ErrorLogMiddleware())
     dp.include_router(router)
     await bot.delete_webhook(drop_pending_updates=True)
-    await dp.start_polling(bot)
+    digest_task = asyncio.create_task(daily_digest_loop(bot))
+    await db.log_event(
+        "bot_start", actor_id=me.id, data={"username": me.username}
+    )
+    await journal.send_log(
+        bot,
+        f"🚀 <b>Бот запущен</b>\n@{html.escape(me.username or '')}\n"
+        f"База: <code>{html.escape(str(db.DB_PATH))}</code>",
+    )
+    try:
+        await dp.start_polling(bot)
+    finally:
+        digest_task.cancel()
+        await bot.session.close()
 
 
 if __name__ == "__main__":
-    import asyncio
-
     asyncio.run(main())

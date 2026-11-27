@@ -1,0 +1,7 @@
+.env
+.venv/
+__pycache__/
+*.pyc
+gossip.db
+gossip.db-*
+gossip-*.db
