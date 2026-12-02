@@ -11,6 +11,7 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
+import aiohttp
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
@@ -3029,6 +3030,28 @@ async def daily_digest_loop(bot: Bot) -> None:
             await asyncio.sleep(3600)
 
 
+async def keepalive_loop() -> None:
+    """Не даём бесплатному Render усыпить сервис между сообщениями."""
+    url = (
+        os.getenv("RENDER_EXTERNAL_URL", "")
+        or os.getenv("KEEPALIVE_URL", "")
+    ).strip()
+    if not url:
+        return
+    while True:
+        await asyncio.sleep(10 * 60)
+        try:
+            async with aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=20)
+            ) as session:
+                async with session.get(url) as response:
+                    await response.read()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.debug("keepalive request failed", exc_info=True)
+
+
 def _since(seconds: int) -> str:
     return (timeutil.now_local() - timedelta(seconds=seconds)).strftime(
         "%Y-%m-%d %H:%M:%S"
@@ -3495,6 +3518,7 @@ async def main() -> None:
     dp.include_router(router)
     await bot.delete_webhook(drop_pending_updates=True)
     digest_task = asyncio.create_task(daily_digest_loop(bot))
+    keepalive_task = asyncio.create_task(keepalive_loop())
     await db.log_event(
         "bot_start", actor_id=me.id, data={"username": me.username}
     )
@@ -3507,6 +3531,7 @@ async def main() -> None:
         await dp.start_polling(bot)
     finally:
         digest_task.cancel()
+        keepalive_task.cancel()
         await bot.session.close()
 
 
