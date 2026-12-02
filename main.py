@@ -98,7 +98,27 @@ logger = logging.getLogger(__name__)
 
 router = Router()
 
-MENU = {"💬 Сплетни", "📜 Правила", "↩️ Ответить", "🎭 Ник", "👤 Админ"}
+# тексты кнопок главного меню
+GOSSIP_BTN = "Сплетни"
+NICK_BTN = "Ник"
+GOSSIP_BTN_OLD = "💬 Сплетни"
+NICK_BTN_OLD = "🎭 Ник"
+GOSSIP_TEXTS = {GOSSIP_BTN, GOSSIP_BTN_OLD}
+NICK_TEXTS = {NICK_BTN, NICK_BTN_OLD}
+
+# premium-emoji из набора randomchek_by_emsetbot
+GOSSIP_ICON_ID = "5199517559208034314"  # 😍
+NICK_ICON_ID = "5197516628434106894"    # 😎
+
+MENU = {
+    GOSSIP_BTN,
+    "📜 Правила",
+    "↩️ Ответить",
+    NICK_BTN,
+    "👤 Админ",
+    GOSSIP_BTN_OLD,
+    NICK_BTN_OLD,
+}
 ADMIN_MENU = {
     "📊 Статистика",
     "🗂 Журнал",
@@ -164,8 +184,19 @@ class Flow(StatesGroup):
 def menu_kb() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
-            [KeyboardButton(text="💬 Сплетни"), KeyboardButton(text="📜 Правила")],
-            [KeyboardButton(text="↩️ Ответить"), KeyboardButton(text="🎭 Ник")],
+            [
+                KeyboardButton(
+                    text=GOSSIP_BTN,
+                    style="primary",
+                    icon_custom_emoji_id=GOSSIP_ICON_ID,
+                ),
+                KeyboardButton(
+                    text=NICK_BTN,
+                    style="primary",
+                    icon_custom_emoji_id=NICK_ICON_ID,
+                ),
+            ],
+            [KeyboardButton(text="📜 Правила"), KeyboardButton(text="↩️ Ответить")],
             [KeyboardButton(text="👤 Админ")],
         ],
         resize_keyboard=True,
@@ -202,10 +233,12 @@ async def _dispatch_menu(message: Message, state: FSMContext) -> None:
     """Повторно обработать кнопку меню после выхода из FSM-состояния."""
     text = message.text or ""
     mapping = {
-        "💬 Сплетни": gossip_hint,
+        GOSSIP_BTN: gossip_hint,
+        GOSSIP_BTN_OLD: gossip_hint,
         "📜 Правила": rules,
         "↩️ Ответить": reply_start,
-        "🎭 Ник": nick_start,
+        NICK_BTN: nick_start,
+        NICK_BTN_OLD: nick_start,
         "👤 Админ": admin_link,
         "📊 Статистика": admin_stats,
         "🗂 Журнал": admin_journal,
@@ -293,7 +326,13 @@ def mute_duration_kb(uid: int) -> InlineKeyboardMarkup:
     if row:
         rows.append(row)
     rows.append(
-        [InlineKeyboardButton(text="Отмена", callback_data=f"mute:cancel:{uid}")]
+        [
+            InlineKeyboardButton(
+                text="Отмена",
+                callback_data=f"mute:cancel:{uid}",
+                style="danger",
+            )
+        ]
     )
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -384,7 +423,13 @@ def validate_nick(raw: str) -> str | None:
 def nick_delete_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="🗑 Удалить ник", callback_data="nick:del")]
+            [
+                InlineKeyboardButton(
+                    text="🗑 Удалить ник",
+                    callback_data="nick:del",
+                    style="danger",
+                )
+            ]
         ]
     )
 
@@ -602,7 +647,7 @@ async def start(message: Message, state: FSMContext) -> None:
         "<b>🤫 Отправляй 100% анонимные сообщения.</b>\n\n"
         "Бот автоматически закинет в канал.\n"
         "Ответ на пост: кинь ссылку на сообщение и текст в одном сообщении.\n"
-        "Ник: кнопка «🎭 Ник» — вместо номера будет (c) твой ник.",
+        "Ник: кнопка «Ник» — вместо номера будет (c) твой ник.",
         reply_markup=menu_kb(),
     )
 
@@ -708,7 +753,7 @@ async def admin_log_search_button(message: Message, state: FSMContext) -> None:
 
 # ─── ник ───────────────────────────────────────────────────────────────────────
 
-@router.message(F.text == "🎭 Ник")
+@router.message(F.text.in_(NICK_TEXTS))
 async def nick_start(message: Message, state: FSMContext) -> None:
     if not await gate(message):
         return
@@ -716,18 +761,31 @@ async def nick_start(message: Message, state: FSMContext) -> None:
     current = await db.get_nick(message.from_user.id)
     if current:
         text = (
-            f"🎭 Твой ник сейчас: <b>(c) {html.escape(current)}</b>\n\n"
-            f"Пришли новый ник ({NICK_MIN}–{NICK_MAX} символов, буквы/цифры).\n"
-            "Сменить на другой — раз в сутки."
+            f"🎭 <b>Твой ник:</b> <b>(c) {html.escape(current)}</b>\n\n"
+            "Можешь поставить новый — он заменит текущий.\n\n"
+            "<b>Правила</b>\n"
+            f"• {NICK_MIN}–{NICK_MAX} символов\n"
+            "• только буквы и цифры\n"
+            "• без пробелов, эмодзи и ссылок\n\n"
+            "Сменить на другой можно раз в 24 часа.\n"
+            "Если удалить ник, этот же можно вернуть без ожидания.\n\n"
+            "Отправь новый ник одним сообщением."
         )
         await state.set_state(Flow.set_nick)
         await message.answer(text, reply_markup=nick_delete_kb())
         return
 
     text = (
-        "🎭 Ник не задан — в канале показывается номер.\n\n"
-        f"Пришли ник ({NICK_MIN}–{NICK_MAX} символов, буквы/цифры).\n"
-        "Вместо № будет <b>(c) твой ник</b>."
+        "🎭 <b>Ник</b>\n\n"
+        "Ник подписывает твои посты вместо номера:\n"
+        "<b>(c) твой_ник</b>\n\n"
+        "<b>Как поставить</b>\n"
+        f"1. Придумай ник: {NICK_MIN}–{NICK_MAX} символов.\n"
+        "2. Можно только буквы и цифры — без пробелов, эмодзи и ссылок.\n"
+        "3. Отправь его одним сообщением — бот сразу сохранит.\n\n"
+        "Ник увидят все в канале. Поменять его на другой можно раз в 24 часа.\n"
+        "Пока ник не задан, под постами будет номер.\n\n"
+        "Например: <code>gubkin2026</code>"
     )
     await state.set_state(Flow.set_nick)
     await message.answer(text, reply_markup=menu_kb())
@@ -740,13 +798,15 @@ async def nick_delete_cb(callback: CallbackQuery, state: FSMContext) -> None:
     await state.clear()
     try:
         await callback.message.edit_text(
-            "✅ Ник удалён. Снова будет нумерация.\n"
-            "Вернуть можно только тот же ник; другой — через сутки."
+            "✅ <b>Ник удалён</b>\n"
+            "Под постами снова будет номер.\n"
+            "Вернуть этот же ник можно в любой момент, другой — через 24 часа."
         )
     except Exception:
         await callback.message.answer(
-            "✅ Ник удалён. Снова будет нумерация.\n"
-            "Вернуть можно только тот же ник; другой — через сутки.",
+            "✅ <b>Ник удалён</b>\n"
+            "Под постами снова будет номер.\n"
+            "Вернуть этот же ник можно в любой момент, другой — через 24 часа.",
             reply_markup=menu_kb(),
         )
     await callback.answer("Ник удалён")
@@ -763,9 +823,10 @@ async def nick_set(message: Message, state: FSMContext) -> None:
     nick = validate_nick(raw)
     if not nick:
         await message.answer(
-            f"🚫 Ник не подходит.\n"
-            f"• {NICK_MIN}–{NICK_MAX} символов\n"
-            "• только буквы и цифры"
+            "🚫 <b>Ник не подошёл</b>\n\n"
+            f"Нужно {NICK_MIN}–{NICK_MAX} символов: только буквы и цифры, "
+            "без пробелов, эмодзи и ссылок.\n"
+            "Попробуй ещё раз. Например: <code>gubkin2026</code>"
         )
         return
 
@@ -778,7 +839,9 @@ async def nick_set(message: Message, state: FSMContext) -> None:
     if current and nick == current:
         await state.clear()
         await message.answer(
-            f"ℹ️ Ник уже <b>(c) {html.escape(nick)}</b>",
+            f"ℹ️ <b>Этот ник уже стоит</b>\n"
+            f"Твой ник: <b>(c) {html.escape(nick)}</b>\n\n"
+            "Можешь оставить его или прислать другой.",
             reply_markup=menu_kb(),
         )
         return
@@ -789,7 +852,8 @@ async def nick_set(message: Message, state: FSMContext) -> None:
         await db.log_event("nick_set", actor_id=message.from_user.id, data={"nick": nick})
         await state.clear()
         await message.answer(
-            f"✅ Ник снова: <b>(c) {html.escape(nick)}</b>",
+            f"✅ <b>Ник восстановлен</b>\n"
+            f"Теперь под постами снова: <b>(c) {html.escape(nick)}</b>",
             reply_markup=menu_kb(),
         )
         return
@@ -798,8 +862,14 @@ async def nick_set(message: Message, state: FSMContext) -> None:
     if last and nick != last and age is not None and age < NICK_CHANGE_COOLDOWN_SEC:
         left = NICK_CHANGE_COOLDOWN_SEC - age
         await message.answer(
-            f"⏳ Другой ник можно поставить через {fmt_left(left)}.\n"
-            + (f"Сейчас можно только: <b>{html.escape(last)}</b>" if last else "")
+            f"⏳ <b>Пока нельзя поставить другой ник</b>\n\n"
+            f"Следующая смена будет через <b>{fmt_left(left)}</b>.\n"
+            + (
+                f"До этого можно вернуть только прежний: "
+                f"<b>(c) {html.escape(last)}</b>."
+                if last
+                else ""
+            )
         )
         return
 
@@ -807,7 +877,8 @@ async def nick_set(message: Message, state: FSMContext) -> None:
     await db.log_event("nick_set", actor_id=message.from_user.id, data={"nick": nick})
     await state.clear()
     await message.answer(
-        f"✅ Ник установлен: <b>(c) {html.escape(nick)}</b>",
+        f"✅ <b>Ник сохранён</b>\n"
+        f"Теперь под твоими постами будет: <b>(c) {html.escape(nick)}</b>",
         reply_markup=menu_kb(),
     )
 
@@ -1437,7 +1508,9 @@ async def import_db_do(message: Message, state: FSMContext) -> None:
                             text="✅ Да, заменить", callback_data="import:yes"
                         ),
                         InlineKeyboardButton(
-                            text="❌ Отмена", callback_data="import:no"
+                            text="❌ Отмена",
+                            callback_data="import:no",
+                            style="danger",
                         ),
                     ]
                 ]
@@ -1513,7 +1586,7 @@ async def admin_back(message: Message, state: FSMContext) -> None:
     await message.answer("Обычное меню:", reply_markup=menu_kb())
 
 
-@router.message(F.text == "💬 Сплетни")
+@router.message(F.text.in_(GOSSIP_TEXTS))
 async def gossip_hint(message: Message, state: FSMContext) -> None:
     if not await gate(message):
         return
@@ -1567,7 +1640,9 @@ def report_reason_kb(token: str) -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(
-                    text="Отмена", callback_data=f"rep:{token}:cancel"
+                    text="Отмена",
+                    callback_data=f"rep:{token}:cancel",
+                    style="danger",
                 )
             ],
         ]
@@ -1900,8 +1975,16 @@ async def media_msg(message: Message, state: FSMContext) -> None:
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="✅ Опубликовать", callback_data=f"m:ok:{key}"),
-                InlineKeyboardButton(text="❌ Отклонить", callback_data=f"m:no:{key}"),
+                InlineKeyboardButton(
+                    text="✅ Опубликовать",
+                    callback_data=f"m:ok:{key}",
+                    style="success",
+                ),
+                InlineKeyboardButton(
+                    text="❌ Отклонить",
+                    callback_data=f"m:no:{key}",
+                    style="danger",
+                ),
             ]
         ]
     )
